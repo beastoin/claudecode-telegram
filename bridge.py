@@ -13,6 +13,7 @@ import collections
 import difflib
 import enum
 import hashlib
+import hmac
 import html
 import http.client
 import http.server
@@ -71,6 +72,7 @@ from claudecode import (
     _get_remote_home,
     _get_tmux_send_lock,
     _is_git_repo,
+    _is_windows_host,
     _log_session_event,
     _project_slug,
     _release_flock,
@@ -964,6 +966,8 @@ class GmailConnector(BaseConnector[GmailMessage]):
         get_registered_workers: WorkerListCallback,
         on_alert: AlertCallback | None = None,
         history_file: str = "",
+        sig_secret: str = "",
+        sig_senders: str = "",
     ) -> None:
         super().__init__(
             sender_filter=from_filter,
@@ -973,6 +977,9 @@ class GmailConnector(BaseConnector[GmailMessage]):
             on_alert=on_alert,
         )
         self.gws_bin: str = gws_bin
+        self._sig_secret: bytes = sig_secret.encode() if sig_secret else b""
+        self._sig_senders: set[str] = {s.strip().lower() for s in sig_senders.split(",") if s.strip()}
+        self._sig_nonces: dict[str, float] = {}
         self._history_id: str | None = None
         self._history_file_path: str = history_file or os.path.join(
             os.path.expanduser("~"),
@@ -1077,6 +1084,50 @@ class GmailConnector(BaseConnector[GmailMessage]):
         except OSError as e:
             _log(_LOG_WARN, "gmail", f"Failed to load historyId: {e}")
         return None
+
+    def is_allowed_sender(self, message: GmailMessage) -> bool:
+        sender = self.extract_sender(message)
+        if sender == self.sender_filter:
+            return True
+        return sender in self._sig_senders
+
+    def _needs_sig_verification(self, sender: str) -> bool:
+        return sender in self._sig_senders
+
+    _SIG_PATTERN: re.Pattern[str] = re.compile(r"<!--\s*X-ANF-Sig:\s*v1\.(\d+)\.([0-9a-f-]+)\.([0-9a-f]+)\s*-->")
+    _SIG_MAX_AGE: int = 300
+
+    def _purge_expired_nonces(self) -> None:
+        cutoff = time.time() - self._SIG_MAX_AGE
+        expired = [n for n, ts in self._sig_nonces.items() if ts < cutoff]
+        for n in expired:
+            del self._sig_nonces[n]
+
+    def verify_email_signature(self, body: str, subject: str) -> tuple[bool, str]:
+        if not self._sig_secret:
+            return False, "no signing secret configured"
+        m = self._SIG_PATTERN.search(body)
+        if not m:
+            return False, "no signature block found"
+        ts_str, nonce, received_hmac = m.group(1), m.group(2), m.group(3)
+        try:
+            ts = int(ts_str)
+        except ValueError:
+            return False, "invalid timestamp"
+        age = abs(time.time() - ts)
+        if age > self._SIG_MAX_AGE:
+            return False, f"signature expired (age={int(age)}s, max={self._SIG_MAX_AGE}s)"
+        self._purge_expired_nonces()
+        if nonce in self._sig_nonces:
+            return False, "replay detected (nonce reused)"
+        body_without_sig = self._SIG_PATTERN.sub("", body).strip()
+        content_hash = hashlib.sha256((subject + body_without_sig).encode()).hexdigest()
+        msg = f"v1.{ts_str}.{nonce}.{content_hash}"
+        expected = hmac.new(self._sig_secret, msg.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, received_hmac):
+            return False, "HMAC mismatch"
+        self._sig_nonces[nonce] = time.time()
+        return True, "ok"
 
     def _bootstrap_history_id(self, skip_disk: bool = False) -> str | None:
         if not skip_disk:
@@ -1371,8 +1422,15 @@ class GmailConnector(BaseConnector[GmailMessage]):
         is_sent = self.is_sent_message(message)
         if not is_sent and not self.is_allowed_sender(message):
             return
+        sender = self.extract_sender(message)
         body = self.extract_body_text(message)
         subject = self.extract_subject(message)
+        if not is_sent and self._needs_sig_verification(sender):
+            ok, reason = self.verify_email_signature(body, subject)
+            if not ok:
+                _log(_LOG_WARN, "gmail", f"Signature verification failed for {sender}: {reason}")
+                return
+            body = self._SIG_PATTERN.sub("", body).strip()
         original_subject = self._strip_subject_prefixes(subject)
         raw_tid = message.get("threadId")
         thread_id: str = str(raw_tid) if isinstance(raw_tid, str) else ""
@@ -1478,19 +1536,21 @@ class GmailConnector(BaseConnector[GmailMessage]):
         self._catchup_unread()
 
     def _catchup_unread(self) -> None:
-        data = self._list_messages(f"from:{self.sender_filter} is:unread in:inbox newer_than:1d", max_results=5)
-        messages_list = (data or {}).get("messages")
-        if not isinstance(messages_list, list):
-            return
-        msg_ids = [m["id"] for m in messages_list if isinstance(m, dict) and isinstance(m.get("id"), str)]
-        if not msg_ids:
-            return
-        _log(_LOG_INFO, "gmail", f"Catch-up: {len(msg_ids)} unread from {self.sender_filter}")
-        for msg_id in msg_ids:
-            try:
-                self._process_message(msg_id)
-            except Exception as e:
-                _log(_LOG_WARN, "gmail", f"Catch-up error {msg_id}: {e}")
+        all_senders = [self.sender_filter, *sorted(self._sig_senders - {self.sender_filter})]
+        for sender in all_senders:
+            data = self._list_messages(f"from:{sender} is:unread in:inbox newer_than:1d", max_results=5)
+            messages_list = (data or {}).get("messages")
+            if not isinstance(messages_list, list):
+                continue
+            msg_ids = [m["id"] for m in messages_list if isinstance(m, dict) and isinstance(m.get("id"), str)]
+            if not msg_ids:
+                continue
+            _log(_LOG_INFO, "gmail", f"Catch-up: {len(msg_ids)} unread from {sender}")
+            for msg_id in msg_ids:
+                try:
+                    self._process_message(msg_id)
+                except Exception as e:
+                    _log(_LOG_WARN, "gmail", f"Catch-up error {msg_id}: {e}")
 
     def stop(self) -> None:
         super().stop()  # Wait for poll thread to exit before saving
@@ -2167,6 +2227,8 @@ def new_gmail() -> GmailConnector:
         on_message=connector_on_message("gmail"),
         get_registered_workers=connector_get_workers,
         on_alert=connector_on_alert("gmail"),
+        sig_secret=GMAIL_SIG_SECRET,
+        sig_senders=GMAIL_SIG_SENDERS,
     )
 
 
@@ -2575,11 +2637,27 @@ def _send_interactive_reply(tmux_name: str, reply: str, details: QuestionDetails
 
 def _get_claude_pid(pane_pid: str, host: str | None = None) -> str | None:
     try:
-        result = _remote_run(
-            ["pgrep", "-P", str(pane_pid), "-f", "claude"],
-            host=host,
-            timeout=TIMEOUT_TMUX_SEND,
-        )
+        if _is_windows_host(host):
+            ps_cmd = (
+                f"powershell -NoProfile -Command "
+                f"\"(Get-CimInstance Win32_Process | Where-Object {{ $_.ParentProcessId -eq {pane_pid} -and $_.Name -match 'claude' }}).ProcessId\""
+            )
+            result = _remote_run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    f"(Get-CimInstance Win32_Process | Where-Object {{ $_.ParentProcessId -eq {pane_pid} -and $_.Name -match 'claude' }}).ProcessId",
+                ],
+                host=host,
+                timeout=TIMEOUT_TMUX_SEND,
+            )
+        else:
+            result = _remote_run(
+                ["pgrep", "-P", str(pane_pid), "-f", "claude"],
+                host=host,
+                timeout=TIMEOUT_TMUX_SEND,
+            )
     except (subprocess.SubprocessError, OSError):
         return None
     if result.returncode != 0:
@@ -2594,7 +2672,19 @@ def _child_count(pid: str, host: str | None = None) -> int:
     if not pid:
         return 0
     try:
-        result = _remote_run(["pgrep", "-P", str(pid)], host=host, timeout=TIMEOUT_TMUX_SEND)
+        if _is_windows_host(host):
+            result = _remote_run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    f"(Get-CimInstance Win32_Process | Where-Object {{ $_.ParentProcessId -eq {pid} }}).ProcessId",
+                ],
+                host=host,
+                timeout=TIMEOUT_TMUX_SEND,
+            )
+        else:
+            result = _remote_run(["pgrep", "-P", str(pid)], host=host, timeout=TIMEOUT_TMUX_SEND)
     except (subprocess.SubprocessError, OSError):
         return 0
     if result.returncode != 0:
@@ -3585,7 +3675,7 @@ def watchdog_loop() -> None:
             _disk_check_counter += 1
             if _disk_check_counter >= 20:
                 _disk_check_counter = 0
-                _watchdog_resource_checks(set(remote_workers.keys()))
+                _watchdog_resource_checks(set(remote_workers.keys()) | set(MONITOR_HOSTS))
             _jsonl_check_counter += 1
             if _jsonl_check_counter >= 20:
                 _jsonl_check_counter = 0
@@ -4959,10 +5049,17 @@ def load_machines_config(path: Path | None = None) -> dict[str, Machine]:
         os_family = _coerce_optional_str(raw.get("os_family"), "os_family", machine_id)
         if not bridge_base_url:
             raise MachineConfigError(f"{config_path}: machine {machine_id!r} bridge_base_url cannot be empty")
-        if not home_root.startswith("/"):
+        if os_family == "windows":
+            if not (len(home_root) >= 3 and home_root[1] == ":" and home_root[2] in ("/", "\\")):
+                raise MachineConfigError(
+                    f"{config_path}: machine {machine_id!r} home_root must be absolute (e.g. C:/Users/...)"
+                )
+        elif not home_root.startswith("/"):
             raise MachineConfigError(f"{config_path}: machine {machine_id!r} home_root must be absolute")
-        if os_family not in ("linux", "darwin"):
-            raise MachineConfigError(f"{config_path}: machine {machine_id!r} os_family must be linux or darwin")
+        if os_family not in ("linux", "darwin", "windows"):
+            raise MachineConfigError(
+                f"{config_path}: machine {machine_id!r} os_family must be linux, darwin, or windows"
+            )
         machines[machine_id] = Machine(
             id=machine_id,
             ssh_target=ssh_target,
@@ -5006,6 +5103,20 @@ def _machine_for_worker_host(host: str | None, machines: dict[str, Machine]) -> 
         role="worker-host",
         configured=False,
     )
+
+
+def _get_worker_os_family(name: str) -> str:
+    host = get_worker_host(name)
+    if host is None:
+        return claudecode._detect_os_family()
+    machines = get_machine_catalog()
+    machine = _machine_for_worker_host(host, machines)
+    return machine.os_family or "linux"
+
+
+def _get_machine_for_host(host: str | None) -> Machine | None:
+    machines = get_machine_catalog()
+    return _machine_for_worker_host(host, machines)
 
 
 def _machine_health(machine: Machine) -> MachineHealthDict:
@@ -5431,7 +5542,10 @@ def _fetch_remote_file(host: str, remote_path: str) -> str | None:
     local_path = os.path.join(tmp_dir, original_name)
     try:
         r = _subprocess_runner.run(
-            ["rsync", "-az", f"{host}:{remote_path}", local_path], capture_output=True, text=True, timeout=TIMEOUT_RSYNC
+            ["rsync", "-az", f"{host}:{remote_path}", local_path],
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT_FULL_SYNC,
         )
         if r.returncode == 0 and os.path.getsize(local_path) > 0:
             return local_path
@@ -5752,6 +5866,20 @@ def _checkin_do_restart(
 
 import claudecode  # noqa: E402  # circular
 
+
+def _host_os_family_for_claudecode(host: str | None) -> str:
+    if host is None:
+        return claudecode._detect_os_family()
+    try:
+        machines = get_machine_catalog()
+    except Exception:
+        return "linux"
+    machine = _machine_for_worker_host(host, machines)
+    return machine.os_family or "linux"
+
+
+claudecode._get_host_os_family = _host_os_family_for_claudecode
+
 if TYPE_CHECKING:
     from telegram import ChatId
 
@@ -6068,13 +6196,21 @@ class WorkerManager:
                     workers.append(self._pipe_worker_entry(name, peer_host, caller_host))
             else:
                 tmux_name = info.get("tmux")
-                tmux_cmd = (
-                    f"echo 'YOUR_NAME: your message here' | "
-                    f"tmux load-buffer - && "
-                    f"tmux paste-buffer -p -r -t {tmux_name} && "
-                    f"sleep 1 && tmux send-keys -t {tmux_name} Enter"
-                )
-                send_example = self._wrap_for_caller(tmux_cmd, peer_host, caller_host)
+                peer_os = _get_worker_os_family(name) if peer_host else claudecode._detect_os_family()
+                if peer_os == "windows":
+                    tmux_cmd = (
+                        f"'YOUR_NAME: your message here' | tmux load-buffer - ; "
+                        f"tmux paste-buffer -p -r -t {tmux_name} ; "
+                        f"Start-Sleep 1 ; tmux send-keys -t {tmux_name} Enter"
+                    )
+                else:
+                    tmux_cmd = (
+                        f"echo 'YOUR_NAME: your message here' | "
+                        f"tmux load-buffer - && "
+                        f"tmux paste-buffer -p -r -t {tmux_name} && "
+                        f"sleep 1 && tmux send-keys -t {tmux_name} Enter"
+                    )
+                send_example = self._wrap_for_caller(tmux_cmd, peer_host, caller_host, peer_os=peer_os)
                 if peer_host and caller_host == peer_host:
                     note = f"On {peer_host} (same machine as caller). Uses paste-buffer -p. Always prefix your name."
                 elif peer_host:
@@ -6098,10 +6234,13 @@ class WorkerManager:
                 )
         return workers
 
-    def _wrap_for_caller(self, cmd: str, peer_host: str | None, caller_host: str | None) -> str:
+    def _wrap_for_caller(self, cmd: str, peer_host: str | None, caller_host: str | None, peer_os: str = "") -> str:
         if caller_host == peer_host:
             return cmd
         ssh_target = peer_host if peer_host is not None else BRIDGE_SSH_TARGET
+        if peer_os == "windows":
+            escaped = cmd.replace("'", "''")
+            return f"ssh {ssh_target} powershell -NoProfile -Command '{escaped}'"
         escaped = cmd.replace('"', '\\"')
         return f'ssh {ssh_target} "{escaped}"'
 
@@ -7597,20 +7736,33 @@ def start_worker_on_target(
     }.items():
         _remote_run(["tmux", "set-environment", "-t", tmux_name, key, value], host=target_host)
     _clock.sleep(DELAY_TMUX_SEND)
+    machine = _get_machine_for_host(target_host)
+    is_win = machine is not None and machine.os_family == "windows"
+    if is_win:
+        env_setup = (
+            "$env:PORT = (tmux show-environment PORT).Split('=',2)[1]; "
+            "$env:TMUX_PREFIX = (tmux show-environment TMUX_PREFIX).Split('=',2)[1]; "
+            "$env:SESSIONS_DIR = (tmux show-environment SESSIONS_DIR).Split('=',2)[1]; "
+            "$env:WORKER_BACKEND = (tmux show-environment WORKER_BACKEND).Split('=',2)[1]; "
+            "$env:BRIDGE_URL = (tmux show-environment BRIDGE_URL).Split('=',2)[1]; "
+            "Remove-Item Env:CLAUDECODE -ErrorAction SilentlyContinue"
+        )
+    else:
+        env_setup = 'eval "$(tmux show-environment -s)" && unset CLAUDECODE'
     _remote_run(
-        ["tmux", "send-keys", "-t", tmux_name, 'eval "$(tmux show-environment -s)" && unset CLAUDECODE', "Enter"],
+        ["tmux", "send-keys", "-t", tmux_name, env_setup, "Enter"],
         host=target_host,
     )
     _clock.sleep(DELAY_TMUX_SEND)
     backend = get_backend(backend_name)
     cli_cmd = backend.start_cmd(session_id or "")
-    if target_host:
+    if target_host and not is_win:
         id_result = _remote_run(["id", "-u"], host=target_host)
         if id_result.returncode == 0 and id_result.stdout.strip() == "0":
             cli_cmd = cli_cmd.replace(" --dangerously-skip-permissions", "")
-    start_cmd = f"unset CLAUDECODE && {cli_cmd}"
+    start_cmd = f"$env:CLAUDECODE = $null; {cli_cmd}" if is_win else f"unset CLAUDECODE && {cli_cmd}"
     if target_cwd:
-        start_cmd = f"cd {shlex.quote(target_cwd)} && {start_cmd}"
+        start_cmd = f"cd '{target_cwd}'; {start_cmd}" if is_win else f"cd {shlex.quote(target_cwd)} && {start_cmd}"
     _log(_LOG_INFO, "teleport", f"start_cmd={start_cmd}")
     _remote_run(["tmux", "send-keys", "-t", tmux_name, start_cmd, "Enter"], host=target_host)
     if backend.is_interactive:
@@ -9357,10 +9509,10 @@ class CommandRouter:
         if not reply_text:
             return None
         first_line = reply_text.split("\n", 1)[0]
-        if first_line.endswith(":"):
-            candidate = first_line[:-1].strip().lower()
+        if first_line.endswith((":", ":**")) or ": " in first_line:
+            candidate = first_line.split(":")[0].strip().strip("*").lower()
             registered = self.workers.get_registered_sessions()
-            if candidate in registered:
+            if candidate and candidate in registered:
                 return candidate
         return None
 
@@ -9567,22 +9719,21 @@ class CommandRouter:
     def _format_chain(chain: list[dict[str, object]]) -> str:
         parts: list[str] = []
         for entry in chain:
-            ts_str = CommandRouter._ts_iso(cast(int | None, entry.get("ts")))
             text = str(entry.get("text", ""))
-            parts.append(f'<message ts="{ts_str}">\n{text}\n</message>')
-        return "\n".join(parts)
+            quoted = "\n".join(f"> {line}" for line in text.split("\n"))
+            parts.append(quoted)
+        return "\n\n".join(parts)
 
     def format_reply_context(self, new_text: str, context_text: str, context_ts: int | None = None) -> str:
         new_text = (new_text or "").strip()
         context_text = (context_text or "").strip()
         if not context_text:
             return new_text
-        if "<message " in context_text:
-            history = context_text
+        if "\n> " in context_text or context_text.startswith("> "):
+            quoted = context_text
         else:
-            ctx_str = CommandRouter._ts_iso(context_ts)
-            history = f'<message ts="{ctx_str}">\n{context_text}\n</message>'
-        return f"<reply_thread>\n{history}\n</reply_thread>\n\n{new_text}"
+            quoted = "\n".join(f"> {line}" for line in context_text.split("\n"))
+        return f"(replying to:)\n{quoted}\n\n{new_text}"
 
     def __init__(self, transport: MessageTransport | None, workers: WorkerManager) -> None:
         if transport is not None and not isinstance(transport, MessageTransport):
@@ -10194,6 +10345,18 @@ class Handler(BaseHTTPRequestHandler):
                     f"escape={escape_flag}, ip={source_ip}",
                 )
             hook_sid = _str_field(data, "session_id") or ""
+            if not hook_sid:
+                _log(
+                    _LOG_WARN,
+                    "hook",
+                    f"POST /outputs without session_id from {session_name} ({len(text)} chars) — likely manual call, will be overwritten by stop hook debounce",
+                )
+                self._send_text(
+                    200,
+                    "⚠️ POST /outputs is hook-only. Do NOT call it manually — your message will be overwritten "
+                    "by the stop hook within 8s. Just write text in your response and it arrives in Telegram automatically.",
+                )
+                return
             # Debounce: buffer this response; if another arrives within the
             # window it replaces this one so only the final text is sent.
             _debounce_hook_response(session_name, text, int(chat_id), hook_sid)
@@ -10733,6 +10896,7 @@ health = BridgeHealth()
 # Workers receive alerts via the relay delivery path and can poll /relay/<id>
 # for alert history. The channel never expires (TTL = 10 years).
 ALERT_WORKERS: list[str] = [w.strip() for w in os.environ.get("BRIDGE_ALERT_WORKERS", "").split(",") if w.strip()]
+MONITOR_HOSTS: list[str] = [h.strip() for h in os.environ.get("BRIDGE_MONITOR_HOSTS", "").split(",") if h.strip()]
 
 # --- Alert routing ---
 _ALERT_ROUTING_FILE = Path.home() / ".config/claudecode-telegram/alert-routing.json"
@@ -11618,7 +11782,7 @@ def _debounce_hook_response(name: str, text: str, chat_id: int, session_id: str)
             cast(threading.Timer, prev["timer"]).cancel()
             prev_len = len(cast(str, prev.get("text", "")))
             _log(
-                _LOG_DEBUG,
+                _LOG_WARN,
                 "hook",
                 f"Debounce: replaced {name} buffered ({prev_len} chars) with new ({len(text)} chars)",
             )
@@ -11642,8 +11806,14 @@ GMAIL_ENABLED = os.environ.get("GMAIL_ENABLED", "0") == "1"
 GMAIL_POLL_INTERVAL = int(os.environ.get("GMAIL_POLL_INTERVAL", "45"))
 GMAIL_FROM_FILTER = os.environ.get("GMAIL_FROM_FILTER", "ngocthinhdp@gmail.com")
 GMAIL_GWS_BIN = os.environ.get("GMAIL_GWS_BIN", os.path.expanduser("~/bin/gws"))
+GMAIL_SIG_SECRET = os.environ.get("GMAIL_SIG_SECRET", "")
+GMAIL_SIG_SENDERS = os.environ.get("GMAIL_SIG_SENDERS", "")
 if GMAIL_ENABLED and not GMAIL_FROM_FILTER.strip():
     raise RuntimeError("GMAIL_FROM_FILTER must be set when GMAIL_ENABLED=1 (security: sender filter required)")
+if GMAIL_ENABLED and GMAIL_SIG_SENDERS and not GMAIL_SIG_SECRET:
+    raise RuntimeError(
+        "GMAIL_SIG_SECRET required when GMAIL_SIG_SENDERS is set (security: cannot verify without secret)"
+    )
 GITHUB_ENABLED = os.environ.get("BRIDGE_GHPOLL_ENABLED", "0") == "1"
 GITHUB_POLL_INTERVAL = int(os.environ.get("BRIDGE_GHPOLL_INTERVAL", "60"))
 _GITHUB_REPO_RAW = os.environ.get("BRIDGE_GHPOLL_REPO", "BasedHardware/omi")

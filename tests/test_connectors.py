@@ -1775,3 +1775,125 @@ class TestGitHubIssuePruning:
         gc._seen_issue_ids = set(range(_MAX_SEEN_IDS + 100))
         gc._prune_seen_ids()
         assert len(gc._seen_issue_ids) == _PRUNE_KEEP
+
+
+# ── Email Signature Verification ─────────────────────────────────────
+
+import hashlib
+import hmac as hmac_mod
+import uuid
+
+
+def _make_signed_body(body, subject, secret, ts=None, nonce=None):
+    ts = ts or str(int(time.time()))
+    nonce = nonce or str(uuid.uuid4())
+    content_hash = hashlib.sha256((subject + body).encode()).hexdigest()
+    msg = f"v1.{ts}.{nonce}.{content_hash}"
+    sig = hmac_mod.new(secret.encode(), msg.encode(), hashlib.sha256).hexdigest()
+    return f"{body}\n<!-- X-ANF-Sig: v1.{ts}.{nonce}.{sig} -->", nonce
+
+
+def make_sig_connector(secret="test_secret_32bytes_abcdef012345"):
+    return make_gmail_connector(
+        sig_secret=secret,
+        sig_senders="hello@anandfactory.com",
+    )
+
+
+class TestEmailSignatureVerification:
+    def test_valid_signature_accepted(self):
+        gc = make_sig_connector()
+        body, _ = _make_signed_body("hello world", "Test Subject", "test_secret_32bytes_abcdef012345")
+        ok, reason = gc.verify_email_signature(body, "Test Subject")
+        assert ok is True
+        assert reason == "ok"
+
+    def test_missing_signature_rejected(self):
+        gc = make_sig_connector()
+        ok, reason = gc.verify_email_signature("no signature here", "Subject")
+        assert ok is False
+        assert "no signature block" in reason
+
+    def test_replay_detected(self):
+        gc = make_sig_connector()
+        body, _ = _make_signed_body("hello", "Sub", "test_secret_32bytes_abcdef012345")
+        ok1, _ = gc.verify_email_signature(body, "Sub")
+        assert ok1 is True
+        ok2, reason2 = gc.verify_email_signature(body, "Sub")
+        assert ok2 is False
+        assert "replay" in reason2
+
+    def test_expired_signature_rejected(self):
+        gc = make_sig_connector()
+        old_ts = str(int(time.time()) - 400)
+        body, _ = _make_signed_body("hello", "Sub", "test_secret_32bytes_abcdef012345", ts=old_ts)
+        ok, reason = gc.verify_email_signature(body, "Sub")
+        assert ok is False
+        assert "expired" in reason
+
+    def test_wrong_hmac_rejected(self):
+        gc = make_sig_connector()
+        ts = str(int(time.time()))
+        nonce = str(uuid.uuid4())
+        body = f"hello\n<!-- X-ANF-Sig: v1.{ts}.{nonce}.deadbeefdeadbeef -->"
+        ok, reason = gc.verify_email_signature(body, "Subject")
+        assert ok is False
+        assert "HMAC mismatch" in reason
+
+    def test_no_secret_configured_rejects(self):
+        gc = make_gmail_connector()
+        ok, reason = gc.verify_email_signature("any body", "any subject")
+        assert ok is False
+        assert "no signing secret" in reason
+
+    def test_sig_sender_allowed(self):
+        gc = make_sig_connector()
+        msg = make_message(from_addr="hello@anandfactory.com")
+        assert gc.is_allowed_sender(msg) is True
+
+    def test_whitelisted_sender_allowed_without_sig(self):
+        gc = make_sig_connector()
+        msg = make_message(from_addr="manager@example.com")
+        assert gc.is_allowed_sender(msg) is True
+
+    def test_unknown_sender_rejected(self):
+        gc = make_sig_connector()
+        msg = make_message(from_addr="random@attacker.com")
+        assert gc.is_allowed_sender(msg) is False
+
+    def test_needs_sig_verification_for_sig_sender(self):
+        gc = make_sig_connector()
+        assert gc._needs_sig_verification("hello@anandfactory.com") is True
+        assert gc._needs_sig_verification("manager@example.com") is False
+
+    def test_nonce_expiry_cleanup(self):
+        gc = make_sig_connector()
+        gc._sig_nonces = {
+            "old-nonce": time.time() - 400,
+            "fresh-nonce": time.time() - 10,
+        }
+        gc._purge_expired_nonces()
+        assert "old-nonce" not in gc._sig_nonces
+        assert "fresh-nonce" in gc._sig_nonces
+
+    def test_process_message_strips_sig_block(self):
+        gc = make_sig_connector()
+        secret = "test_secret_32bytes_abcdef012345"
+        raw_body = "Hello from anf system"
+        signed_body, _ = _make_signed_body(raw_body, "System Alert", secret)
+        msg = make_message(from_addr="hello@anandfactory.com", subject="System Alert", body_text=signed_body)
+        with patch.object(gc, "get_message", return_value=msg), \
+             patch.object(gc, "mark_as_read", return_value=True):
+            gc._process_message("msg123")
+        gc.on_message.assert_called_once()
+        _, html_text, plain_text, *_ = gc.on_message.call_args[0]
+        assert "X-ANF-Sig" not in plain_text
+        assert "Hello from anf system" in plain_text
+
+    def test_process_message_rejects_bad_sig(self):
+        gc = make_sig_connector()
+        body = "Bad email\n<!-- X-ANF-Sig: v1.0.fake-nonce.badhmac -->"
+        msg = make_message(from_addr="hello@anandfactory.com", subject="Bad", body_text=body)
+        with patch.object(gc, "get_message", return_value=msg):
+            gc._process_message("msg123")
+        gc.on_message.assert_not_called()

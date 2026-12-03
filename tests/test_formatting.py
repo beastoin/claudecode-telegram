@@ -199,13 +199,9 @@ def test_format_reply_context_with_timestamp():
 
     b = bridge.CommandRouter.__new__(bridge.CommandRouter)
     result = b.format_reply_context('do this', 'I did that', 1719403200)
-    assert '<reply_thread>' in result
-    assert '</reply_thread>' in result
-    assert 'ts="2024-06-26T12:00:00Z"' in result
-    assert 'I did that' in result
-    # New message is OUTSIDE the thread block
+    assert '(replying to:)' in result
+    assert '> I did that' in result
     assert result.endswith('do this')
-    assert '</reply_thread>\n\ndo this' in result
 
 
 def test_format_reply_context_without_timestamp():
@@ -213,23 +209,22 @@ def test_format_reply_context_without_timestamp():
 
     b = bridge.CommandRouter.__new__(bridge.CommandRouter)
     result = b.format_reply_context('do this', 'I did that')
-    assert '<reply_thread>' in result
-    assert 'I did that' in result
+    assert '(replying to:)' in result
+    assert '> I did that' in result
     assert result.endswith('do this')
 
 
 def test_format_reply_context_chain():
-    """Chain context (already XML) wraps; new message outside."""
+    """Chain context (already quoted) preserved; new message outside."""
     import bridge
 
     b = bridge.CommandRouter.__new__(bridge.CommandRouter)
-    chain = '<message ts="2026-10-25T12:00:00Z">\nlee: deploy done\n</message>\n<message ts="2026-10-25T12:01:00Z">\nmanager: check logs\n</message>'
+    chain = '> lee: deploy done\n\n> manager: check logs'
     result = b.format_reply_context('actually wait', chain)
-    assert '<reply_thread>' in result
-    assert 'lee: deploy done' in result
-    assert 'manager: check logs' in result
+    assert '(replying to:)' in result
+    assert '> lee: deploy done' in result
+    assert '> manager: check logs' in result
     assert result.endswith('actually wait')
-    assert '</reply_thread>\n\nactually wait' in result
 
 
 def test_format_reply_context_no_context():
@@ -241,24 +236,24 @@ def test_format_reply_context_no_context():
 
 
 def test_format_reply_context_multiline():
-    """Multi-line messages preserved."""
+    """Multi-line messages preserved in quoted format."""
     import bridge
 
     b = bridge.CommandRouter.__new__(bridge.CommandRouter)
     result = b.format_reply_context('line one\nline two', 'ctx line', 1719403200)
     assert 'line one\nline two' in result
-    assert 'ctx line' in result
+    assert '> ctx line' in result
 
 
-def test_format_reply_new_message_outside_thread():
-    """New message is outside reply_thread, not inside."""
+def test_format_reply_new_message_outside_quoted():
+    """New message is after quoted context, not inside."""
     import bridge
 
     b = bridge.CommandRouter.__new__(bridge.CommandRouter)
     result = b.format_reply_context('do this', 'context', 1719403200)
-    thread_end = result.index('</reply_thread>')
+    quoted_end = result.rindex('> context') + len('> context')
     new_msg_start = result.index('do this')
-    assert new_msg_start > thread_end
+    assert new_msg_start > quoted_end
 
 
 def test_message_history_record_and_walk():
@@ -278,10 +273,8 @@ def test_message_history_record_and_walk():
     assert str(chain[0]["text"]) == "deploy done"
 
     formatted = bridge.CommandRouter._format_chain(chain)
-    assert 'ts="1970-01-01T00:16:40Z"' in formatted
-    assert 'deploy done' in formatted
-    assert 'ts="1970-01-01T00:16:41Z"' in formatted
-    assert 'nice, check logs' in formatted
+    assert '> deploy done' in formatted
+    assert '> nice, check logs' in formatted
 
     bridge._msg_history.clear()
     bridge._msg_history_order.clear()

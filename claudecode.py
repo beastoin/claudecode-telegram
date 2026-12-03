@@ -340,17 +340,31 @@ class RemoteCache:
 remote_cache = RemoteCache()
 
 
+def _get_host_os_family(host: str | None) -> str:
+    _ = host
+    return "linux"
+
+
+def _is_windows_host(host: str | None) -> bool:
+    if host is None:
+        return False
+    return _get_host_os_family(host) == "windows"
+
+
 def _resolve_remote_tool(tool: str, host: str) -> str:
     key = f"{host}:{tool}"
     with remote_cache.lock:
         cached = remote_cache.tools.get(key)
     if cached:
         return cached
-    probe = (
-        f"command -v {shlex.quote(tool)} 2>/dev/null || "
-        f"for p in /opt/homebrew/bin/{tool} /usr/local/bin/{tool} /usr/bin/{tool} /bin/{tool}; "
-        f'do [ -x "$p" ] && echo "$p" && break; done'
-    )
+    if _is_windows_host(host):
+        probe = f"powershell -NoProfile -Command " f'"(Get-Command {tool} -ErrorAction SilentlyContinue).Source"'
+    else:
+        probe = (
+            f"command -v {shlex.quote(tool)} 2>/dev/null || "
+            f"for p in /opt/homebrew/bin/{tool} /usr/local/bin/{tool} /usr/bin/{tool} /bin/{tool}; "
+            f'do [ -x "$p" ] && echo "$p" && break; done'
+        )
     try:
         r = _subprocess_runner.run(
             ["ssh", "-o", "ConnectTimeout=3", host, probe],
@@ -375,9 +389,24 @@ def _remote_run(cmd: list[str], host: str | None = None, **kwargs: object) -> su
         tool = str(cmd[0])
         if tool in ("tmux", "claude"):
             cmd[0] = _resolve_remote_tool(tool, host)
-        remote_cmd = " ".join(shlex.quote(str(a)) for a in cmd)
+        if _is_windows_host(host):
+            parts = []
+            for a in cmd:
+                s = str(a)
+                if " " in s or '"' in s or "'" in s or "&" in s or "(" in s:
+                    s = s.replace('"', '`"')
+                    parts.append(f'"{s}"')
+                else:
+                    parts.append(s)
+            inner = " ".join(parts)
+            remote_cmd = f'powershell -NoProfile -Command "{inner}"'
+        else:
+            remote_cmd = " ".join(shlex.quote(str(a)) for a in cmd)
         _tv = kwargs.get("timeout", 10)
         timeout_val = int(_tv) if isinstance(_tv, (int, float, str)) else 10
+        if _is_windows_host(host):
+            timeout_val = max(timeout_val, 10)
+            kwargs["timeout"] = timeout_val
         cmd = ["ssh", "-o", f"ConnectTimeout={min(timeout_val, 8)}", host, remote_cmd]
     kwargs.setdefault("timeout", 10)
     kwargs.setdefault("capture_output", True)

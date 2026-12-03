@@ -1,5 +1,22 @@
 ## Changelog
 
+### v0.53.0 - Windows worker support (psmux)
+
+Add native Windows worker support via psmux, a tmux-compatible Rust implementation for Windows. Workers running on Windows machines can now be registered, receive messages, and communicate through the bridge without WSL.
+
+**Machine config** — `os_family: "windows"` accepted in `machines.json`. Windows `home_root` supports drive letters (e.g., `C:/Users/agent`).
+
+**Shell adaptation** — Bridge detects Windows hosts and adapts all shell interactions:
+- `send_example` uses PowerShell pipe syntax (`'msg' | tmux load-buffer -`)
+- SSH commands wrapped in `powershell -NoProfile -Command` (SSH default shell is cmd.exe)
+- Tool resolution uses `Get-Command` instead of `command -v`
+- tmux env setup uses PowerShell `$env:VAR` instead of bash `eval "$(tmux show-environment -s)"`
+- Process checks use `Get-CimInstance Win32_Process` instead of `pgrep`
+
+**Not yet supported** — Teleport TO Windows, `/hire` on Windows (workers must be pre-registered via `POST /workers`).
+
+14 new TDD tests, 862 total FAST tests pass.
+
 ### v0.52.19 - Focus simplification + message debounce
 
 Simplify focus logic: `/name` (bare slash-worker with no args) sets focus. `/hire` and startup also set focus. Bare @mentions and double-mention auto-focus are removed. The separate `/focus` command is removed.

@@ -140,22 +140,34 @@ Two watchdog layers exist:
 
 If modifying either: test manually first, use `stdbuf -oL` for unbuffered output, add delays between kill and port check.
 
-### Bridge lifecycle: always use bridge.sh, never raw kill
+### Bridge lifecycle: always use Makefile or bridge.sh, never raw kill
 
-Stop, start, and check with the management script only:
+Use the Makefile for all bridge operations:
 ```bash
-./bridge.sh --node prod stop        # stop
-./bridge.sh --node prod status      # verify
-./bridge.sh --node prod run         # start
-./bridge.sh --node prod status      # verify again after start
+make status              # check bridge state
+make health              # watchdog, poll, dispatch health
+make restart             # stop + start (the ONLY correct way)
+make deploy              # lint → test → restart → verify
+make dev                 # lint + fast tests (no restart)
+make logs                # tail live bridge output
 ```
-Never use `kill`, `pkill`, or `kill -9` on bridge processes. The script tracks PIDs, cleans up tunnels, and preserves worker state. Raw kill skips all of that.
+
+Or `bridge.sh` directly when needed:
+```bash
+./bridge.sh --node prod stop
+./bridge.sh --node prod run
+./bridge.sh --node prod status
+```
+
+**Never use `kill`, `pkill`, or `kill -9` on bridge processes.** The script tracks PIDs, cleans up tunnels, and preserves worker state. Raw kill skips all of that and causes outages.
+
+**Deploying code changes:** Always `make deploy`. It enforces: lint → fast tests → restart → health check. Never restart manually after editing bridge.py.
 
 **Deployment order for breaking changes:** restart the bridge (server) first, verify with `status`, THEN deploy hooks/clients. Never update consumers before the server is running the new code.
 
 ### Node credentials [SPEC-006]
 
-Token env files live at `~/.config/claudecode-telegram/<node>.env`. Use them for restarts:
+Token env files live at `~/.config/claudecode-telegram/<node>.env`. The Makefile loads `prod.env` automatically. For manual use:
 ```bash
 source ~/.config/claudecode-telegram/prod.env
 TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" ./bridge.sh --node prod run
@@ -175,6 +187,21 @@ Concurrent sends to the same tmux session interleave. Fix: per-session locks in 
 | grep -P | Supported | Not supported (use `grep -E`) |
 
 Always use portable alternatives or a try-fallback pattern.
+
+### Windows worker support (psmux)
+
+Windows workers use psmux (tmux-compatible Rust implementation). The tmux commands are identical. The bridge handles platform differences:
+
+| Concern | Linux/macOS | Windows |
+|---------|-------------|---------|
+| `send_example` | `echo ... \| tmux load-buffer -` | PowerShell pipe: `'...' \| tmux load-buffer -` |
+| SSH shell | bash (default) | cmd.exe → wrapped in `powershell -NoProfile -Command` |
+| Tool resolution | `command -v` | `Get-Command` |
+| tmux env setup | `eval "$(tmux show-environment -s)"` | PowerShell `$env:VAR = (tmux show-environment VAR).Split('=',2)[1]` |
+| Process check | `pgrep -P <pid>` | `Get-CimInstance Win32_Process \| Where-Object ParentProcessId` |
+| `machines.json` | `os_family: "linux"` or `"darwin"` | `os_family: "windows"`, `home_root: "C:/Users/..."` |
+
+Teleport TO Windows is not yet supported (teleport FROM Windows works via standard bridge API).
 
 ### Sed placeholders in conditionals
 

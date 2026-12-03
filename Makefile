@@ -6,6 +6,8 @@
 
 SHELL := /bin/bash
 TEST_ENV := $(HOME)/.config/claudecode-telegram/test.env
+PROD_ENV := $(HOME)/.config/claudecode-telegram/prod.env
+NODE ?= prod
 TRIASSIC4_HOST := triassic-4
 TRIASSIC4_USER := bridge-test
 TRIASSIC4_PYTHON := python3.12
@@ -13,7 +15,8 @@ TRIASSIC4_PYTHON := python3.12
 # Load token from test.env (extract TELEGRAM_BOT_TOKEN only, never ADMIN_CHAT_ID)
 TOKEN = $(shell grep '^TELEGRAM_BOT_TOKEN=' $(TEST_ENV) 2>/dev/null | cut -d= -f2)
 
-.PHONY: test test-fast test-full test-remote test-pytest lint check cd help
+.PHONY: test test-fast test-full test-remote test-pytest lint check cd help \
+        start stop restart status health logs deploy dev
 
 help: ## Show available targets
 	@grep -E '^[a-z].*:.*## ' $(MAKEFILE_LIST) | sort | awk -F ':.*## ' '{printf "  %-20s %s\n", $$1, $$2}'
@@ -87,3 +90,66 @@ cd: ## Full CD pipeline: lint → local FAST → triassic-4 cross-platform
 
 lint: ## Run mypy type checking
 	python3 -m mypy bridge.py claudecode.py telegram.py shared.py --ignore-missing-imports
+
+# ── Bridge Lifecycle ──────────────────────────────────────────────────
+
+start: ## Start bridge (NODE=prod by default)
+	@test -f "$(PROD_ENV)" || { echo "ERROR: No $(PROD_ENV)"; exit 1; }
+	@source "$(PROD_ENV)" && TELEGRAM_BOT_TOKEN="$$TELEGRAM_BOT_TOKEN" \
+		./bridge.sh --node $(NODE) run &
+	@sleep 15
+	@$(MAKE) status NODE=$(NODE)
+
+stop: ## Stop bridge
+	./bridge.sh --node $(NODE) stop
+	@sleep 2
+	@./bridge.sh --node $(NODE) status | head -3
+
+restart: ## Restart bridge (stop + start, the ONLY correct way)
+	@echo "═══ Stopping $(NODE) ═══"
+	@$(MAKE) stop NODE=$(NODE) || true
+	@sleep 3
+	@echo "═══ Starting $(NODE) ═══"
+	@$(MAKE) start NODE=$(NODE)
+
+status: ## Show bridge status
+	./bridge.sh --node $(NODE) status | head -15
+
+health: ## Show bridge health (requires running bridge)
+	@curl -sf --max-time 5 http://127.0.0.1:8271/health | python3 -c "import sys,json;d=json.load(sys.stdin);s=d.get('signals',{});print('uptime:',d.get('uptime_seconds','?'),'s');print('active:',d.get('state',{}).get('active','none'));print('watchdog:',s.get('watchdog',{}).get('ok','?'));print('poll:',s.get('poll',{}).get('ok','?'));print('dispatch:',s.get('dispatch',{}).get('last_ok_ago_s','none'),'s ago')" || echo "ERROR: bridge not responding on :8271"
+
+logs: ## Tail bridge log (Ctrl-C to stop)
+	@PID=$$(cat $$HOME/.claude/telegram/nodes/$(NODE)/pid 2>/dev/null); \
+	if [ -n "$$PID" ] && [ -d /proc/$$PID ]; then \
+		LOGFILE=$$(readlink /proc/$$PID/fd/1 2>/dev/null); \
+		if [ -n "$$LOGFILE" ] && [ -f "$$LOGFILE" ]; then \
+			tail -f "$$LOGFILE"; \
+		else \
+			echo "Bridge PID $$PID running but stdout not a file — check bridge.sh run output"; \
+		fi \
+	else \
+		echo "No running bridge for node $(NODE)"; \
+	fi
+
+# ── Deploy ────────────────────────────────────────────────────────────
+
+deploy: ## Deploy code change: test → restart → verify (safe workflow)
+	@echo "═══ Step 1/4: Lint ═══"
+	@$(MAKE) check
+	@echo ""
+	@echo "═══ Step 2/4: Fast tests ═══"
+	@$(MAKE) test-fast
+	@echo ""
+	@echo "═══ Step 3/4: Restart bridge ═══"
+	@$(MAKE) restart NODE=$(NODE)
+	@echo ""
+	@echo "═══ Step 4/4: Health check ═══"
+	@sleep 5
+	@$(MAKE) health
+	@echo ""
+	@echo "✅ Deploy complete — bridge $(NODE) running with latest code"
+
+dev: ## Dev loop: lint + fast tests (no restart)
+	@$(MAKE) check
+	@echo ""
+	@$(MAKE) test-fast

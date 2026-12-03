@@ -278,6 +278,7 @@ class TestHandleHookResponse:
                 "session": "lee",
                 "text": "feature built",
                 "source": "lee",
+                "session_id": "hook-sid-001",
             }).encode()
             handler.handle_hook_response(body)
             # Flush debounce timer immediately (simulates timer expiry)
@@ -326,6 +327,7 @@ class TestHandleHookResponse:
                 "session": "newworker",
                 "text": "hello",
                 "source": "newworker",
+                "session_id": "hook-sid-002",
             }).encode()
             handler.handle_hook_response(body)
         handler.send_response.assert_called_with(200)
@@ -347,17 +349,38 @@ class TestHandleHookResponse:
              patch.object(bridge, "get_chat_id_file", return_value=cid_file):
             # First response (partial/intermediate)
             body1 = json.dumps({
-                "session": "lee", "text": "ack", "source": "lee",
+                "session": "lee", "text": "ack", "source": "lee", "session_id": "sid-1",
             }).encode()
             handler.handle_hook_response(body1)
             # Second response (final, replaces first)
             body2 = json.dumps({
-                "session": "lee", "text": "full response here", "source": "lee",
+                "session": "lee", "text": "full response here", "source": "lee", "session_id": "sid-1",
             }).encode()
             handler.handle_hook_response(body2)
             # Flush — only the last text should be sent
             bridge._flush_hook_response("lee")
         mock_send.assert_called_once_with("lee", "full response here", 12345, log_prefix="Response")
+
+    def test_hook_response_rejects_manual_call_without_session_id(self, tmp_path):
+        """POST /outputs without session_id is rejected with a warning."""
+        import bridge
+        handler = _make_handler()
+        handler.handle_hook_response = bridge.Handler.handle_hook_response.__get__(handler, bridge.Handler)
+        cid_file = bridge.SESSIONS_DIR / "lee" / "chat_id"
+        cid_file.parent.mkdir(parents=True)
+        cid_file.write_text("12345")
+        with patch.object(bridge, "send_response_to_telegram") as mock_send, \
+             patch.object(bridge, "get_chat_id_file", return_value=cid_file):
+            body = json.dumps({
+                "session": "lee",
+                "text": "my long message",
+                "source": "lee",
+            }).encode()
+            handler.handle_hook_response(body)
+        mock_send.assert_not_called()
+        handler.send_response.assert_called_with(200)
+        written = handler.wfile.getvalue().decode()
+        assert "hook-only" in written
 
 
 # ── GET /machines ─────────────────────────────────────────

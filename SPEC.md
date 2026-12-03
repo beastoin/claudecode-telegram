@@ -1,6 +1,6 @@
 # Design Philosophy
 
-> Version: 0.52.19
+> Version: 0.53.0
 
 ## Documentation Contract
 
