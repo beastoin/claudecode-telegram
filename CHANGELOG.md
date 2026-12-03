@@ -1,5 +1,22 @@
 ## Changelog
 
+### v0.53.1 - Teleport-to-Windows support
+
+Complete the Windows worker support by enabling teleport TO Windows hosts. All teleport pipeline functions now detect `os_family: "windows"` and use PowerShell equivalents instead of bash/Unix commands.
+
+**Shell adaptation for teleport:**
+- `_ensure_workspace_trusted_remote`: PowerShell JSON edit instead of `python3 -c` with `fcntl`
+- `sync_session_transcript`: `New-Item` instead of `bash -c mkdir -p`
+- `sync_shared_repos`: PowerShell `git pull` and `Copy-Item` instead of `bash -c`
+- `install_hooks_on_target`: skip `chmod`, PowerShell onboarding JSON instead of `python3`
+- `rsync_working_directory`: `scp -r` instead of `rsync` (rsync not available on Windows)
+- `sync_credentials_to_target`: `scp` + `Move-Item` instead of `rsync` + `mv` + `chmod`
+- `sync_session_files_to_target`: `scp` + PowerShell `New-Item` instead of `rsync` + `mkdir -p`
+
+**File transfer:** All `rsync` calls to/from Windows targets fall back to `scp` (OpenSSH built-in on Windows). Directory transfers use `scp -r`.
+
+16 new TDD tests (teleport-to-Windows), 878 total FAST tests pass. E2E verified on triassic-6.
+
 ### v0.53.0 - Windows worker support (psmux)
 
 Add native Windows worker support via psmux, a tmux-compatible Rust implementation for Windows. Workers running on Windows machines can now be registered, receive messages, and communicate through the bridge without WSL.

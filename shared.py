@@ -680,7 +680,7 @@ class RelayChannelDict(TypedDict):
 
 # --- Core ---
 
-VERSION = "0.53.0"
+VERSION = "0.53.1"
 
 
 def _str_field(d: Mapping[str, object], key: str, default: str = "") -> str:

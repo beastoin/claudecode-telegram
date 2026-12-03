@@ -7323,26 +7323,45 @@ def _ensure_workspace_trusted_remote(
     if not host:
         _ensure_workspace_trusted(cwd)
         return
-    script = (
-        "import json, pathlib, os, fcntl; "
-        "p = pathlib.Path(os.path.expanduser('~/.claude.json')); "
-        "lk = open(str(p) + '.lock', 'w'); "
-        "fcntl.flock(lk, fcntl.LOCK_EX); "
-        "d = json.loads(p.read_text()) if p.exists() else {}; "
-        "proj = d.setdefault('projects', {}); "
-        f"e = proj.get({cwd!r}, {{}}); "
-        "changed = e.get('hasTrustDialogAccepted') is not True; "
-        f"proj[{cwd!r}] = {{**e, 'hasTrustDialogAccepted': True}} if changed else e; "
-        "p.write_text(json.dumps(d, indent=2)) if changed else None; "
-        "fcntl.flock(lk, fcntl.LOCK_UN); lk.close(); "
-        "print('trusted' if changed else 'already')"
-    )
-    with _log_suppress(OSError, TimeoutError, tag="trust", msg=f"remote pre-trust {cwd} on {host}: "):
-        r = _remote_run(["python3", "-c", script], host=host, timeout=TIMEOUT_TMUX_SEND)
-        if r.returncode == 0:
-            _log(_LOG_INFO, "trust", f"remote pre-trust {cwd} on {host}: {r.stdout.strip()}")
-        else:
-            _log(_LOG_WARN, "trust", f"remote pre-trust failed on {host}: {r.stderr[:200]}")
+    if _is_windows_host(host):
+        cwd_escaped = cwd.replace("'", "''")
+        ps_script = (
+            f"$p = Join-Path $env:USERPROFILE '.claude.json'; "
+            f"$d = if (Test-Path $p) {{ Get-Content $p -Raw | ConvertFrom-Json -AsHashtable }} else {{ @{{}} }}; "
+            f"if (-not $d.ContainsKey('projects')) {{ $d['projects'] = @{{}} }}; "
+            f"$e = if ($d['projects'].ContainsKey('{cwd_escaped}')) {{ $d['projects']['{cwd_escaped}'] }} else {{ @{{}} }}; "
+            f"$e['hasTrustDialogAccepted'] = $true; "
+            f"$d['projects']['{cwd_escaped}'] = $e; "
+            f"$d | ConvertTo-Json -Depth 10 | Set-Content $p; "
+            f"Write-Output 'trusted'"
+        )
+        with _log_suppress(OSError, TimeoutError, tag="trust", msg=f"remote pre-trust {cwd} on {host}: "):
+            r = _remote_run(["powershell", "-NoProfile", "-Command", ps_script], host=host, timeout=TIMEOUT_TMUX_SEND)
+            if r.returncode == 0:
+                _log(_LOG_INFO, "trust", f"remote pre-trust {cwd} on {host}: {r.stdout.strip()}")
+            else:
+                _log(_LOG_WARN, "trust", f"remote pre-trust failed on {host}: {r.stderr[:200]}")
+    else:
+        script = (
+            "import json, pathlib, os, fcntl; "
+            "p = pathlib.Path(os.path.expanduser('~/.claude.json')); "
+            "lk = open(str(p) + '.lock', 'w'); "
+            "fcntl.flock(lk, fcntl.LOCK_EX); "
+            "d = json.loads(p.read_text()) if p.exists() else {}; "
+            "proj = d.setdefault('projects', {}); "
+            f"e = proj.get({cwd!r}, {{}}); "
+            "changed = e.get('hasTrustDialogAccepted') is not True; "
+            f"proj[{cwd!r}] = {{**e, 'hasTrustDialogAccepted': True}} if changed else e; "
+            "p.write_text(json.dumps(d, indent=2)) if changed else None; "
+            "fcntl.flock(lk, fcntl.LOCK_UN); lk.close(); "
+            "print('trusted' if changed else 'already')"
+        )
+        with _log_suppress(OSError, TimeoutError, tag="trust", msg=f"remote pre-trust {cwd} on {host}: "):
+            r = _remote_run(["python3", "-c", script], host=host, timeout=TIMEOUT_TMUX_SEND)
+            if r.returncode == 0:
+                _log(_LOG_INFO, "trust", f"remote pre-trust {cwd} on {host}: {r.stdout.strip()}")
+            else:
+                _log(_LOG_WARN, "trust", f"remote pre-trust failed on {host}: {r.stderr[:200]}")
 
 
 def _build_teleport_context(
@@ -7439,7 +7458,32 @@ def rsync_working_directory(
     source_cwd: str, target_cwd: str, source_host: str | None = None, target_host: str | None = None, full: bool = False
 ) -> bool:
 
-    _remote_run(["mkdir", "-p", target_cwd], host=target_host)
+    if target_host and _is_windows_host(target_host):
+        _remote_run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                f"New-Item -ItemType Directory -Force -Path '{target_cwd}' | Out-Null",
+            ],
+            host=target_host,
+        )
+    else:
+        _remote_run(["mkdir", "-p", target_cwd], host=target_host)
+    use_scp = (target_host and _is_windows_host(target_host)) or (source_host and _is_windows_host(source_host))
+    if use_scp:
+        src = source_cwd.rstrip("/")
+        dst = target_cwd.rstrip("/")
+        if source_host:
+            cmd = ["scp", "-r", "-q", f"{source_host}:{src}/.", dst]
+        elif target_host:
+            cmd = ["scp", "-r", "-q", f"{src}/.", f"{target_host}:{dst}"]
+        else:
+            cmd = ["scp", "-r", "-q", src, dst]
+        r = _subprocess_runner.run(cmd, capture_output=True, text=True, timeout=TIMEOUT_FULL_SYNC)
+        if r.returncode != 0:
+            _log(_LOG_WARN, "teleport", f"scp failed: cmd={cmd} rc={r.returncode} stderr={r.stderr[:500]}")
+        return r.returncode == 0
     cmd = ["rsync", "-az", "--update"]
     gitignore_tmpfile = None
     if not full:
@@ -7493,19 +7537,37 @@ def sync_session_transcript(
     source_dir = f".claude/projects/{source_slug}"
     target_dir = f".claude/projects/{target_slug}"
     if target_host:
-        _remote_run(["bash", "-c", f"mkdir -p $HOME/{target_dir}"], host=target_host)
+        if _is_windows_host(target_host):
+            _remote_run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    f"New-Item -ItemType Directory -Force -Path (Join-Path $env:USERPROFILE '{target_dir}') | Out-Null",
+                ],
+                host=target_host,
+            )
+        else:
+            _remote_run(["bash", "-c", f"mkdir -p $HOME/{target_dir}"], host=target_host)
     else:
         os.makedirs(os.path.expanduser(f"~/{target_dir}"), exist_ok=True)
     jsonl = f"{session_id}.jsonl"
+    use_scp = (target_host and _is_windows_host(target_host)) or (source_host and _is_windows_host(source_host))
     for item in [jsonl, f"{session_id}/"]:
         if source_host:
             src_path = f"~/{source_dir}/{item}"
             local_dst = os.path.expanduser(f"~/{target_dir}/")
-            cmd = ["rsync", "-az", "--update", f"{source_host}:{src_path}", local_dst]
+            if use_scp:
+                cmd = ["scp", "-r", "-q", f"{source_host}:{src_path}", local_dst]
+            else:
+                cmd = ["rsync", "-az", "--update", f"{source_host}:{src_path}", local_dst]
         elif target_host:
             local_src = os.path.expanduser(f"~/{source_dir}/{item}")
             dst_path = f"~/{target_dir}/"
-            cmd = ["rsync", "-az", "--update", local_src, f"{target_host}:{dst_path}"]
+            if use_scp:
+                cmd = ["scp", "-r", "-q", local_src, f"{target_host}:{dst_path}"]
+            else:
+                cmd = ["rsync", "-az", "--update", local_src, f"{target_host}:{dst_path}"]
         else:
             local_src = os.path.expanduser(f"~/{source_dir}/{item}")
             local_dst = os.path.expanduser(f"~/{target_dir}/")
@@ -7542,26 +7604,53 @@ def sync_shared_repos(target_host: str, chat_id: int | str | None = None) -> lis
                     )
                 except (subprocess.SubprocessError, OSError) as e:
                     _warn(f"git push {rn}: {e}")
+        is_win = _is_windows_host(target_host)
         for rn in git_repos:
             try:
-                _remote_run(
-                    ["bash", "-c", f"cd ~/{rn} 2>/dev/null && git pull origin master 2>/dev/null || true"],
-                    host=target_host,
-                    timeout=TIMEOUT_LARGE_TRANSFER,
-                )
+                if is_win:
+                    _remote_run(
+                        [
+                            "powershell",
+                            "-NoProfile",
+                            "-Command",
+                            f"if (Test-Path ~/{rn}) {{ Set-Location ~/{rn}; git pull origin master 2>&1 | Out-Null }}",
+                        ],
+                        host=target_host,
+                        timeout=TIMEOUT_LARGE_TRANSFER,
+                    )
+                else:
+                    _remote_run(
+                        ["bash", "-c", f"cd ~/{rn} 2>/dev/null && git pull origin master 2>/dev/null || true"],
+                        host=target_host,
+                        timeout=TIMEOUT_LARGE_TRANSFER,
+                    )
             except (subprocess.SubprocessError, OSError) as e:
                 _warn(f"git pull {rn} on {target_host}: {e}")
         for subdir in ("skills", "hooks", "scripts"):
             try:
-                _remote_run(
-                    [
-                        "bash",
-                        "-c",
-                        f"[ -d ~/agent-config/.claude/{subdir} ] && rsync -az --checksum ~/agent-config/.claude/{subdir}/ ~/.claude/{subdir}/",
-                    ],
-                    host=target_host,
-                    timeout=TIMEOUT_LARGE_TRANSFER,
-                )
+                if is_win:
+                    _remote_run(
+                        [
+                            "powershell",
+                            "-NoProfile",
+                            "-Command",
+                            f"$src = Join-Path ~ 'agent-config/.claude/{subdir}'; "
+                            f"$dst = Join-Path ~ '.claude/{subdir}'; "
+                            f"if (Test-Path $src) {{ Copy-Item -Path $src/* -Destination $dst -Recurse -Force }}",
+                        ],
+                        host=target_host,
+                        timeout=TIMEOUT_LARGE_TRANSFER,
+                    )
+                else:
+                    _remote_run(
+                        [
+                            "bash",
+                            "-c",
+                            f"[ -d ~/agent-config/.claude/{subdir} ] && rsync -az --checksum ~/agent-config/.claude/{subdir}/ ~/.claude/{subdir}/",
+                        ],
+                        host=target_host,
+                        timeout=TIMEOUT_LARGE_TRANSFER,
+                    )
             except (subprocess.SubprocessError, OSError) as e:
                 _warn(f"agent-config deploy {subdir}: {e}")
         remote_home = _get_remote_home(target_host)
@@ -7576,11 +7665,12 @@ def sync_shared_repos(target_host: str, chat_id: int | str | None = None) -> lis
                 finally:
                     os.close(fd)
                 try:
-                    _subprocess_runner.run(
-                        ["rsync", "-az", tmp, f"{target_host}:.claude/settings.json"],
-                        capture_output=True,
-                        timeout=TIMEOUT_REMOTE_CMD,
+                    settings_cmd = (
+                        ["scp", "-q", tmp, f"{target_host}:.claude/settings.json"]
+                        if is_win
+                        else ["rsync", "-az", tmp, f"{target_host}:.claude/settings.json"]
                     )
+                    _subprocess_runner.run(settings_cmd, capture_output=True, timeout=TIMEOUT_REMOTE_CMD)
                 finally:
                     os.unlink(tmp)
     except (subprocess.SubprocessError, OSError) as e:
@@ -7592,30 +7682,49 @@ def install_hooks_on_target(target_host: str) -> list[str]:
     if not target_host:
         return []
     warnings = []
+    is_win = _is_windows_host(target_host)
     try:
-        _remote_run(["chmod", "-R", "700", ".claude/hooks"], host=target_host)
+        if not is_win:
+            _remote_run(["chmod", "-R", "700", ".claude/hooks"], host=target_host)
         claude_json = os.path.expanduser("~/.claude.json")
         if os.path.exists(claude_json):
-            _subprocess_runner.run(
-                ["rsync", "-az", claude_json, f"{target_host}:.claude.json"],
-                capture_output=True,
-                timeout=TIMEOUT_REMOTE_CMD,
+            cj_cmd = (
+                ["scp", "-q", claude_json, f"{target_host}:.claude.json"]
+                if is_win
+                else ["rsync", "-az", claude_json, f"{target_host}:.claude.json"]
             )
+            _subprocess_runner.run(cj_cmd, capture_output=True, timeout=TIMEOUT_REMOTE_CMD)
         else:
-            _remote_run(
-                [
-                    "python3",
-                    "-c",
-                    "import json,os,pathlib;"
-                    'p=pathlib.Path(os.path.expanduser("~/.claude.json"));'
-                    "d=json.loads(p.read_text()) if p.exists() else {};"
-                    'd["hasCompletedOnboarding"]=True;'
-                    'd.setdefault("numStartups",1);'
-                    "p.write_text(json.dumps(d))",
-                ],
-                host=target_host,
-                timeout=TIMEOUT_REMOTE_CMD,
-            )
+            if is_win:
+                _remote_run(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-Command",
+                        "$p = Join-Path $env:USERPROFILE '.claude.json'; "
+                        "$d = if (Test-Path $p) { Get-Content $p -Raw | ConvertFrom-Json -AsHashtable } else { @{} }; "
+                        "$d['hasCompletedOnboarding'] = $true; "
+                        "if (-not $d.ContainsKey('numStartups')) { $d['numStartups'] = 1 }; "
+                        "$d | ConvertTo-Json -Depth 10 | Set-Content $p",
+                    ],
+                    host=target_host,
+                    timeout=TIMEOUT_REMOTE_CMD,
+                )
+            else:
+                _remote_run(
+                    [
+                        "python3",
+                        "-c",
+                        "import json,os,pathlib;"
+                        'p=pathlib.Path(os.path.expanduser("~/.claude.json"));'
+                        "d=json.loads(p.read_text()) if p.exists() else {};"
+                        'd["hasCompletedOnboarding"]=True;'
+                        'd.setdefault("numStartups",1);'
+                        "p.write_text(json.dumps(d))",
+                    ],
+                    host=target_host,
+                    timeout=TIMEOUT_REMOTE_CMD,
+                )
     except (subprocess.SubprocessError, OSError) as e:
         w = f"hook install: {e}"
         warnings.append(w)
@@ -7628,15 +7737,27 @@ def sync_session_files_to_target(name: str, target_sessions_dir: str, target_hos
     if not local_session_dir.is_dir():
         return
     remote_session_dir = f"{target_sessions_dir}/{name}"
-    _remote_run(["mkdir", "-p", remote_session_dir], host=target_host)
+    if _is_windows_host(target_host):
+        _remote_run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                f"New-Item -ItemType Directory -Force -Path '{remote_session_dir}' | Out-Null",
+            ],
+            host=target_host,
+        )
+    else:
+        _remote_run(["mkdir", "-p", remote_session_dir], host=target_host)
+    use_scp = _is_windows_host(target_host)
     for fname in ["chat_id", "claude_session_id"]:
         local_file = local_session_dir / fname
         if local_file.exists():
-            _subprocess_runner.run(
-                ["rsync", "-az", str(local_file), f"{target_host}:{remote_session_dir}/{fname}"],
-                capture_output=True,
-                timeout=TIMEOUT_REMOTE_CMD,
-            )
+            if use_scp:
+                cmd = ["scp", "-q", str(local_file), f"{target_host}:{remote_session_dir}/{fname}"]
+            else:
+                cmd = ["rsync", "-az", str(local_file), f"{target_host}:{remote_session_dir}/{fname}"]
+            _subprocess_runner.run(cmd, capture_output=True, timeout=TIMEOUT_REMOTE_CMD)
 
 
 def sync_credentials_to_target(target_host: str) -> None:
@@ -7665,16 +7786,42 @@ def sync_credentials_to_target(target_host: str) -> None:
             if remote_refresh and remote_refresh != local_refresh and remote_exp > now_ms:
                 _log(_LOG_INFO, "creds", f"Target {target_host} has independent valid credentials, skipping sync")
                 return
-    _remote_run(["mkdir", "-p", ".claude"], host=target_host)
-    _subprocess_runner.run(
-        ["rsync", "-az", local_creds, f"{target_host}:.claude/.credentials.json.tmp"],
-        capture_output=True,
-        timeout=TIMEOUT_REMOTE_CMD,
+    is_win = _is_windows_host(target_host)
+    if is_win:
+        _remote_run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "New-Item -ItemType Directory -Force -Path (Join-Path $env:USERPROFILE '.claude') | Out-Null",
+            ],
+            host=target_host,
+        )
+    else:
+        _remote_run(["mkdir", "-p", ".claude"], host=target_host)
+    copy_cmd = (
+        ["scp", "-q", local_creds, f"{target_host}:.claude/.credentials.json.tmp"]
+        if is_win
+        else ["rsync", "-az", local_creds, f"{target_host}:.claude/.credentials.json.tmp"]
     )
-    _remote_run(
-        ["mv", ".claude/.credentials.json.tmp", ".claude/.credentials.json"], host=target_host, capture_output=True
-    )
-    _remote_run(["chmod", "600", ".claude/.credentials.json"], host=target_host)
+    _subprocess_runner.run(copy_cmd, capture_output=True, timeout=TIMEOUT_REMOTE_CMD)
+    if is_win:
+        _remote_run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Move-Item -Force (Join-Path $env:USERPROFILE '.claude/.credentials.json.tmp') "
+                "(Join-Path $env:USERPROFILE '.claude/.credentials.json')",
+            ],
+            host=target_host,
+            capture_output=True,
+        )
+    else:
+        _remote_run(
+            ["mv", ".claude/.credentials.json.tmp", ".claude/.credentials.json"], host=target_host, capture_output=True
+        )
+        _remote_run(["chmod", "600", ".claude/.credentials.json"], host=target_host)
     _log(_LOG_INFO, "creds", f"Synced credentials to {target_host}")
 
 
