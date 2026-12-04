@@ -338,7 +338,8 @@ function tokenSearch(token: string): string {
 
 async function diagnoseRemote(host: string, sessionName: string): Promise<string | null> {
   try {
-    await execFileAsync('ssh', ['-o', 'ConnectTimeout=3', host, 'true'], { timeout: 5000 });
+    const pingCmd: string = isWindowsHost(host) ? 'echo.' : 'true';
+    await execFileAsync('ssh', ['-o', 'ConnectTimeout=3', host, pingCmd], { timeout: 5000 });
   } catch {
     return `Cannot reach ${host} — SSH connection failed`;
   }
