@@ -1329,7 +1329,7 @@ class GmailConnector(BaseConnector[GmailMessage]):
         parts: list[str] = []
         for i, (header, body) in enumerate(messages):
             level = depth - i
-            prefix = "> " * level
+            prefix = ">" * level + " "
             header_lines = header.split("\n")
             quoted_header = "\n".join(prefix + hl for hl in header_lines)
             quoted_body = "\n".join(prefix + line if line.strip() else prefix.rstrip() for line in body.split("\n"))
