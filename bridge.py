@@ -7435,7 +7435,8 @@ def sync_working_directory(
     source_cwd: str, target_cwd: str, source_host: str | None = None, target_host: str | None = None, full: bool = False
 ) -> bool:
 
-    if not full and _is_git_repo(source_cwd, host=source_host):
+    is_win_target = target_host and _is_windows_host(target_host)
+    if not full and not is_win_target and _is_git_repo(source_cwd, host=source_host):
         project = _get_project_name(source_cwd, host=source_host)
         if project:
             try:

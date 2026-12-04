@@ -1377,11 +1377,31 @@ def _get_remote_home(host: str | None) -> str:
         cached = remote_cache.home_dirs.get(host or "")
     if cached is not None:
         return cached
+    home = ""
     try:
-        r = _remote_run(["bash", "-c", "echo $HOME"], host=host, timeout=TIMEOUT_TMUX_SEND)
-        home = r.stdout.strip() if r.returncode == 0 else ""
-    except (subprocess.SubprocessError, OSError):
-        home = ""
+        machines_file = os.path.expanduser("~/.config/claudecode-telegram/machines.json")
+        if os.path.isfile(machines_file):
+            with open(machines_file) as f:
+                mdata = json.load(f)
+            for _name, m in mdata.get("machines", {}).items():
+                if m.get("ssh_target") == host and m.get("home_root"):
+                    home = m["home_root"]
+                    break
+    except (OSError, ValueError):
+        pass
+    if not home:
+        try:
+            if _is_windows_host(host):
+                r = _remote_run(
+                    ["powershell", "-NoProfile", "-Command", "Write-Output $env:USERPROFILE"],
+                    host=host,
+                    timeout=TIMEOUT_TMUX_SEND,
+                )
+            else:
+                r = _remote_run(["bash", "-c", "echo $HOME"], host=host, timeout=TIMEOUT_TMUX_SEND)
+            home = r.stdout.strip() if r.returncode == 0 else ""
+        except (subprocess.SubprocessError, OSError):
+            home = ""
     with remote_cache.lock:
         remote_cache.home_dirs[host or ""] = home
     return home
