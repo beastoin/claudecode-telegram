@@ -10121,9 +10121,12 @@ class CommandRouter:
     @staticmethod
     def _format_chain(chain: list[dict[str, object]]) -> str:
         parts: list[str] = []
-        for entry in chain:
+        depth = len(chain)
+        for i, entry in enumerate(chain):
             text = str(entry.get("text", ""))
-            quoted = "\n".join(f"> {line}" for line in text.split("\n"))
+            level = depth - i
+            prefix = ">" * level + " "
+            quoted = "\n".join(prefix + line if line.strip() else prefix.rstrip() for line in text.split("\n"))
             parts.append(quoted)
         return "\n\n".join(parts)
 
