@@ -7907,6 +7907,23 @@ def start_worker_on_target(
     skip_session_sync: bool = False,
 ) -> bool:
 
+    def _win_tmux_paste(host: str, sess: str, text: str) -> None:
+        fd, p = tempfile.mkstemp(prefix="tmux-paste-", suffix=".txt")
+        try:
+            os.write(fd, text.encode())
+        finally:
+            os.close(fd)
+        _subprocess_runner.run(
+            ["scp", "-q", p, f"{host}:tmux-paste-buf.txt"],
+            capture_output=True,
+            timeout=TIMEOUT_FILE_TRANSFER,
+        )
+        os.unlink(p)
+        _remote_run(["tmux", "load-buffer", "-t", sess, "tmux-paste-buf.txt"], host=host)
+        _remote_run(["tmux", "paste-buffer", "-t", sess], host=host)
+        _clock.sleep(DELAY_TMUX_SEND)
+        _remote_run(["tmux", "send-keys", "-t", sess, "Enter"], host=host)
+
     tmux_name = f"{TMUX_PREFIX}{name}"
     _remote_run(["tmux", "kill-session", "-t", tmux_name], host=target_host)
     _clock.sleep(DELAY_TMUX_SEND)
@@ -7940,20 +7957,32 @@ def start_worker_on_target(
         _remote_run(["tmux", "set-environment", "-t", tmux_name, key, value], host=target_host)
     _clock.sleep(DELAY_TMUX_SEND)
     if is_win:
-        env_setup = (
-            "$env:PORT = (tmux show-environment PORT).Split('=',2)[1]; "
-            "$env:TMUX_PREFIX = (tmux show-environment TMUX_PREFIX).Split('=',2)[1]; "
-            "$env:SESSIONS_DIR = (tmux show-environment SESSIONS_DIR).Split('=',2)[1]; "
-            "$env:WORKER_BACKEND = (tmux show-environment WORKER_BACKEND).Split('=',2)[1]; "
-            "$env:BRIDGE_URL = (tmux show-environment BRIDGE_URL).Split('=',2)[1]; "
-            "Remove-Item Env:CLAUDECODE -ErrorAction SilentlyContinue"
+        ps1_body = (
+            "foreach ($line in (tmux show-environment)) {\n"
+            "  if ($line -match '^([^=]+)=(.*)$') {\n"
+            "    [System.Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')\n"
+            "  }\n"
+            "}\n"
+            "Remove-Item Env:CLAUDECODE -ErrorAction SilentlyContinue\n"
         )
+        fd, ps1_path = tempfile.mkstemp(prefix="tmux-env-", suffix=".ps1")
+        try:
+            os.write(fd, ps1_body.encode())
+        finally:
+            os.close(fd)
+        _subprocess_runner.run(
+            ["scp", "-q", ps1_path, f"{target_host}:tmux-env-setup.ps1"],
+            capture_output=True,
+            timeout=TIMEOUT_FILE_TRANSFER,
+        )
+        os.unlink(ps1_path)
+        _win_tmux_paste(target_host, tmux_name, ". ~/tmux-env-setup.ps1")
     else:
         env_setup = 'eval "$(tmux show-environment -s)" && unset CLAUDECODE'
-    _remote_run(
-        ["tmux", "send-keys", "-t", tmux_name, env_setup, "Enter"],
-        host=target_host,
-    )
+        _remote_run(
+            ["tmux", "send-keys", "-t", tmux_name, env_setup, "Enter"],
+            host=target_host,
+        )
     _clock.sleep(DELAY_TMUX_SEND)
     backend = get_backend(backend_name)
     cli_cmd = backend.start_cmd(session_id or "")
@@ -7965,7 +7994,10 @@ def start_worker_on_target(
     if target_cwd:
         start_cmd = f"cd '{target_cwd}'; {start_cmd}" if is_win else f"cd {shlex.quote(target_cwd)} && {start_cmd}"
     _log(_LOG_INFO, "teleport", f"start_cmd={start_cmd}")
-    _remote_run(["tmux", "send-keys", "-t", tmux_name, start_cmd, "Enter"], host=target_host)
+    if is_win:
+        _win_tmux_paste(target_host, tmux_name, start_cmd)
+    else:
+        _remote_run(["tmux", "send-keys", "-t", tmux_name, start_cmd, "Enter"], host=target_host)
     if backend.is_interactive:
         for delay, key in [(3.0, "Enter"), (2.0, "Enter"), (1.0, "Enter"), (1.0, "Enter")]:
             _clock.sleep(delay)
