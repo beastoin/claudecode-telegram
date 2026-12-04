@@ -7949,8 +7949,8 @@ def start_worker_on_target(
             timeout=TIMEOUT_FILE_TRANSFER,
         )
         os.unlink(p)
-        _remote_run(["tmux", "load-buffer", "-t", sess, "tmux-paste-buf.txt"], host=host)
-        _remote_run(["tmux", "paste-buffer", "-t", sess], host=host)
+        _remote_run(["tmux", "load-buffer", "-t", sess, "tmux-paste-buf.txt"], host=host, timeout=TIMEOUT_FILE_TRANSFER)
+        _remote_run(["tmux", "paste-buffer", "-t", sess], host=host, timeout=TIMEOUT_FILE_TRANSFER)
         _clock.sleep(DELAY_TMUX_SEND)
         _remote_run(["tmux", "send-keys", "-t", sess, "Enter"], host=host)
 

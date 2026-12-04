@@ -400,7 +400,9 @@ def _remote_run(cmd: list[str], host: str | None = None, **kwargs: object) -> su
             parts = []
             for a in cmd:
                 s = str(a)
-                if " " in s or '"' in s or "'" in s or "&" in s or "(" in s:
+                if "#" in s and '"' not in s and "'" not in s:
+                    parts.append(f"'{s}'")
+                elif " " in s or '"' in s or "'" in s or "&" in s or "(" in s:
                     s = s.replace('"', '`"')
                     parts.append(f'"{s}"')
                 else:
