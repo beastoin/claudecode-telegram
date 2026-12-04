@@ -6710,6 +6710,91 @@ def cmd_pilot(router: CommandRouter, name: str, chat_id: int) -> bool:
     return True
 
 
+def handle_pilot_endpoint(handler: Handler, body: bytes) -> None:
+    """POST /pilot — spawn a pilot session for one or more workers."""
+    data = handler._parse_body(body)
+    if data is None:
+        return
+    workers_raw = data.get("workers") or data.get("worker") or data.get("name") or ""
+    if isinstance(workers_raw, list):
+        names = [str(w).lower().strip() for w in workers_raw if w]
+    else:
+        names = str(workers_raw).lower().strip().split()
+    if not names:
+        handler._send_error_json(400, "Missing 'workers' — name or list of names")
+        return
+    ttl = int(data.get("ttl", 1800))
+    ttl = max(300, min(ttl, 7200))
+
+    prefix = os.environ.get("TMUX_PREFIX", "claude-prod-")
+    if "all" in names:
+        assert worker_manager is not None
+        registered = worker_manager.scan_tmux_sessions()
+        registry = _load_registry()
+        for rname, rinfo in registry.get("workers", {}).items():
+            if rinfo.get("host") and rname not in registered:
+                registered[rname] = {"tmux": f"{prefix}{rname}", "host": rinfo["host"]}
+        if not registered:
+            handler._send_error_json(404, "No active workers found")
+            return
+        names = sorted(registered.keys())
+
+    session_entries: list[str] = []
+    display_names: list[str] = []
+    for n in names:
+        session_name = f"{prefix}{n}" if not n.startswith("claude-") else n
+        worker_host = get_worker_host(n)
+        entry = f"{session_name}@{worker_host}" if worker_host else session_name
+        session_entries.append(entry)
+        display_names.append(n)
+
+    bridge_dir = os.path.dirname(os.path.abspath(__file__))
+    pilot_script = os.path.join(bridge_dir, "pilot", "pilot.js")
+    slug_name = "-".join(display_names[:3]) if len(display_names) <= 3 else f"team{len(display_names)}"
+    result = tool_manager.spawn(
+        "pilot",
+        slug_name,
+        ttl=ttl,
+        extra_args=["--sessions", ",".join(session_entries)],
+        runtime="node",
+        script_dir=pilot_script,
+    )
+    if not result:
+        handler._send_error_json(503, "No available ports or spawn failed")
+        return
+
+    url, token = result
+    pilot_url = url
+    if len(session_entries) > 1:
+        ts = time.strftime("%m%d-%H%M", time.gmtime(core._clock.time()))
+        slug = "-".join(display_names) + "-" + ts if len(display_names) <= 3 else f"team{len(display_names)}-{ts}"
+        session_names_list = [e.split("@")[0] for e in session_entries]
+        pilot_port = urlparse(url).port or 10171
+        host = urlparse(BRIDGE_PUBLIC_URL).hostname if BRIDGE_PUBLIC_URL else "localhost"
+        with _log_suppress(urllib.error.URLError, OSError, TimeoutError, level=_LOG_DEBUG, tag="pilot:api"):
+            payload = json.dumps({"slug": slug, "sessions": session_names_list, "ttl": ttl}).encode()
+            req = urllib.request.Request(
+                f"http://{host}:{pilot_port}/api/grid-session?token={token}",
+                data=payload,
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with core._urlopen(req, timeout=TIMEOUT_TMUX_SEND) as resp:
+                cast(dict[str, object], json.loads(resp.read()))
+        pilot_url = f"http://{host}:{pilot_port}/grid/{_urlquote(slug)}?token={token}"
+
+    handler._send_json(
+        200,
+        {
+            "ok": True,
+            "url": pilot_url,
+            "token": token,
+            "workers": display_names,
+            "ttl": ttl,
+        },
+    )
+
+
 def cmd_rewind(router: CommandRouter, name: str, chat_id: int) -> bool:
     if not name:
         router.reply(chat_id, "Usage: /rewind <name>", outcome="Needs decision")
@@ -11136,6 +11221,7 @@ def _setup_endpoint_routes() -> None:
     r.add(P, "/alerts", lambda h, b, _m: h.handle_health_alert(b))
     r.add(P, "/connectors/restarts", lambda h, b, _m: h.handle_connectors_restart(b))
     r.add(P, "/teleport", lambda h, b, _m: handle_teleport_endpoint(h, b))
+    r.add(P, "/pilot", lambda h, b, _m: handle_pilot_endpoint(h, b))
     r.add_pattern(P, r"^/guests/send", lambda h, b, m: h.handle_guest_send(b))
     r.add_pattern(P, r"^/guests/reply", lambda h, b, m: h.handle_guest_reply(b))
     r.add_pattern(P, r"^/channels/([^/]+)/members$", lambda h, b, m: h.handle_channel_members(_mg(m), b))
@@ -11790,6 +11876,18 @@ ENDPOINT_REGISTRY: dict[str, dict[str, object]] = {
         "auth": "none",
         "mutates": True,
         "example": {"name": "hal", "target": "macmini"},
+    },
+    "POST /pilot": {
+        "description": "Spawn a pilot terminal session for one or more workers",
+        "tier": "admin",
+        "body": [
+            {"name": "workers", "type": "string or list", "required": True, "description": "Worker name(s), or 'all'"},
+            {"name": "ttl", "type": "int", "description": "Session TTL in seconds (300-7200, default 1800)"},
+        ],
+        "response": {"ok": "bool", "url": "string", "token": "string", "workers": "list", "ttl": "int"},
+        "auth": "none",
+        "mutates": True,
+        "example": {"workers": "max"},
     },
     "GET /health/workers": {
         "description": "Watchdog state for all workers",
