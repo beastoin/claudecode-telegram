@@ -7910,10 +7910,12 @@ def start_worker_on_target(
     tmux_name = f"{TMUX_PREFIX}{name}"
     _remote_run(["tmux", "kill-session", "-t", tmux_name], host=target_host)
     _clock.sleep(DELAY_TMUX_SEND)
-    r = _remote_run(
-        ["tmux", "new-session", "-d", "-s", tmux_name, "-x", "200", "-y", "50"],
-        host=target_host,
-    )
+    new_session_cmd = ["tmux", "new-session", "-d", "-s", tmux_name, "-x", "200", "-y", "50"]
+    machine = _get_machine_for_host(target_host)
+    is_win = machine is not None and machine.os_family == "windows"
+    if is_win:
+        new_session_cmd.extend(["powershell", "-NoProfile", "-NoLogo"])
+    r = _remote_run(new_session_cmd, host=target_host)
     if r.returncode != 0:
         _log(
             _LOG_WARN,
@@ -7937,8 +7939,6 @@ def start_worker_on_target(
     }.items():
         _remote_run(["tmux", "set-environment", "-t", tmux_name, key, value], host=target_host)
     _clock.sleep(DELAY_TMUX_SEND)
-    machine = _get_machine_for_host(target_host)
-    is_win = machine is not None and machine.os_family == "windows"
     if is_win:
         env_setup = (
             "$env:PORT = (tmux show-environment PORT).Split('=',2)[1]; "
