@@ -140,28 +140,35 @@ class TestRemapPathWindows:
 class TestEnsureWorkspaceTrustedWindows:
     def test_uses_powershell_instead_of_python3_fcntl_on_windows(self):
         """On Windows targets, workspace trust must NOT use python3 -c with fcntl
-        (fcntl doesn't exist on Windows). Should use PowerShell JSON edit."""
+        (fcntl doesn't exist on Windows). Should scp a .ps1 script and run via ssh."""
         import bridge
 
-        calls = []
+        subprocess_calls = []
 
-        def capture_remote_run(cmd, **kwargs):
-            calls.append(cmd)
-            return _mock_remote_run_ok("trusted")
+        def capture_subprocess(cmd, **kwargs):
+            subprocess_calls.append(cmd)
+            r = MagicMock()
+            r.returncode = 0
+            r.stdout = "trusted"
+            r.stderr = ""
+            return r
 
         with (
-            patch("bridge._remote_run", side_effect=capture_remote_run),
             patch("bridge._is_windows_host", return_value=True),
+            patch("bridge._subprocess_runner") as mock_subproc,
         ):
+            mock_subproc.run = capture_subprocess
             bridge._ensure_workspace_trusted_remote(
                 "C:/Users/beastoinagents/project",
                 "windows-triassic-6",
             )
 
-        assert len(calls) >= 1
-        all_cmds = " ".join(str(a) for c in calls for a in c)
+        all_cmds = " ".join(str(a) for c in subprocess_calls for a in c)
         assert "fcntl" not in all_cmds, "fcntl doesn't exist on Windows"
-        assert "powershell" in all_cmds.lower() or "PowerShell" in all_cmds
+        scp_calls = [c for c in subprocess_calls if c[0] == "scp"]
+        assert len(scp_calls) >= 1, f"Expected scp call to upload .ps1 script, got: {subprocess_calls}"
+        ssh_calls = [c for c in subprocess_calls if c[0] == "ssh" and "powershell" in " ".join(str(a) for a in c)]
+        assert len(ssh_calls) >= 1, f"Expected ssh+powershell call, got: {subprocess_calls}"
 
     def test_still_uses_python3_on_linux(self):
         """Linux targets still use the python3 -c approach (regression check)."""
@@ -418,30 +425,36 @@ class TestDoTeleportToWindows:
 class TestEnsureWorkspaceTrustedWindowsDetail:
     def test_powershell_trust_script_edits_claude_json(self):
         """The PowerShell workspace trust script must:
-        1. Read ~/.claude.json (or create it)
+        1. scp a .ps1 script that edits ~/.claude.json
         2. Set projects.<cwd>.hasTrustDialogAccepted = true
-        3. Write it back
+        3. Run via ssh + powershell -File
         Without using fcntl (Unix-only)."""
         import bridge
 
-        calls = []
+        subprocess_calls = []
 
-        def capture_remote_run(cmd, **kwargs):
-            calls.append(cmd)
-            return _mock_remote_run_ok("trusted")
+        def capture_subprocess(cmd, **kwargs):
+            subprocess_calls.append(cmd)
+            r = MagicMock()
+            r.returncode = 0
+            r.stdout = "trusted"
+            r.stderr = ""
+            return r
 
         with (
-            patch("bridge._remote_run", side_effect=capture_remote_run),
             patch("bridge._is_windows_host", return_value=True),
+            patch("bridge._subprocess_runner") as mock_subproc,
         ):
+            mock_subproc.run = capture_subprocess
             bridge._ensure_workspace_trusted_remote(
                 "C:/Users/beastoinagents/project",
                 "windows-triassic-6",
             )
 
-        assert len(calls) >= 1
-        all_cmds = " ".join(str(a) for c in calls for a in c)
-        assert "hasTrustDialogAccepted" in all_cmds or "trust" in all_cmds.lower()
+        scp_calls = [c for c in subprocess_calls if c[0] == "scp"]
+        assert len(scp_calls) >= 1, "Expected scp to upload .ps1 trust script"
+        scp_dst = str(scp_calls[0][-1])
+        assert "trust-workspace.ps1" in scp_dst
 
 
 # ── 9. install_hooks_on_target: onboarding JSON without fcntl ─────────────

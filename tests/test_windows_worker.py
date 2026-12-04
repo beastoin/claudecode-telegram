@@ -272,7 +272,7 @@ class TestResolveRemoteToolWindows:
 class TestTmuxEnvWindows:
     def test_start_worker_on_target_uses_powershell_env_on_windows(self):
         """When starting a worker on a Windows target, the shell env setup
-        should use PowerShell syntax instead of bash eval."""
+        should scp a .ps1 script and paste it via tmux load-buffer."""
         import bridge
 
         win_machine = bridge.Machine(
@@ -283,15 +283,26 @@ class TestTmuxEnvWindows:
             os_family="windows",
         )
 
-        calls = []
+        remote_calls = []
+        subprocess_calls = []
+
         def mock_remote_run(cmd, **kwargs):
-            calls.append(cmd)
+            remote_calls.append(cmd)
             r = MagicMock()
             r.returncode = 0
             r.stdout = ""
             return r
 
+        def mock_subprocess_run(cmd, **kwargs):
+            subprocess_calls.append(cmd)
+            r = MagicMock()
+            r.returncode = 0
+            r.stdout = ""
+            r.stderr = ""
+            return r
+
         with patch("bridge._remote_run", side_effect=mock_remote_run), \
+             patch("bridge._subprocess_runner") as mock_subproc, \
              patch("bridge._clock") as mock_clock, \
              patch("bridge._get_machine_for_host", return_value=win_machine), \
              patch("bridge.get_backend") as mock_backend, \
@@ -300,6 +311,7 @@ class TestTmuxEnvWindows:
              patch("bridge._remap_path", return_value="/sessions"), \
              patch("bridge.get_claude_session_id", return_value=None), \
              patch("bridge._get_claude_pid", return_value="123"):
+            mock_subproc.run = mock_subprocess_run
             mock_backend_obj = MagicMock()
             mock_backend_obj.is_interactive = True
             mock_backend_obj.start_cmd.return_value = "claude"
@@ -314,16 +326,21 @@ class TestTmuxEnvWindows:
                 backend_name="claude",
             )
 
-        # Find the send-keys call that sets up environment
-        env_setup_calls = [
-            c for c in calls
-            if len(c) >= 4 and c[0] == "tmux" and c[1] == "send-keys"
-            and any("environment" in str(a).lower() or "CLAUDECODE" in str(a) for a in c)
+        # Env setup uses scp to upload .ps1 script
+        scp_env_calls = [
+            c for c in subprocess_calls
+            if c[0] == "scp" and "tmux-env-setup.ps1" in str(c[-1])
         ]
-        assert len(env_setup_calls) >= 1, f"Expected env setup call, got calls: {[c for c in calls if 'send-keys' in str(c)]}"
-        env_cmd = " ".join(str(a) for a in env_setup_calls[0])
-        assert 'eval "$(tmux show-environment -s)"' not in env_cmd
-        assert "$env:" in env_cmd or "Remove-Item" in env_cmd
+        assert len(scp_env_calls) >= 1, f"Expected scp of env setup .ps1, got: {subprocess_calls}"
+        # Start cmd also uses scp + tmux load-buffer (not send-keys with inline text)
+        scp_paste_calls = [
+            c for c in subprocess_calls
+            if c[0] == "scp" and "tmux-paste-buf.txt" in str(c[-1])
+        ]
+        assert len(scp_paste_calls) >= 1, f"Expected scp of tmux-paste-buf.txt, got: {subprocess_calls}"
+        # Must NOT use bash eval
+        all_remote = " ".join(str(a) for c in remote_calls for a in c)
+        assert 'eval "$(tmux show-environment -s)"' not in all_remote
 
 
 # ── 6. _get_worker_os_family helper ──────────────────────────────────────
@@ -414,23 +431,30 @@ class TestWrapForCallerWindows:
 
 class TestGetClaudePidWindows:
     def test_get_claude_pid_uses_powershell_on_windows(self):
-        """On Windows hosts, _get_claude_pid should use PowerShell
-        process lookup instead of pgrep."""
+        """On Windows hosts, _get_claude_pid should scp a .ps1 script
+        and run via ssh + powershell -File instead of pgrep."""
         import bridge
 
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = "1234\n"
+        subprocess_calls = []
+
+        def mock_subprocess_run(cmd, **kwargs):
+            subprocess_calls.append(cmd)
+            r = MagicMock()
+            r.returncode = 0
+            r.stdout = "1234\n" if cmd[0] == "ssh" else ""
+            r.stderr = ""
+            return r
 
         with patch("bridge._is_windows_host", return_value=True), \
-             patch("bridge._remote_run", return_value=mock_result) as mock_run:
+             patch("bridge._subprocess_runner") as mock_subproc:
+            mock_subproc.run = mock_subprocess_run
             pid = bridge._get_claude_pid("5678", host="windows-triassic-6")
 
         assert pid == "1234"
-        cmd = mock_run.call_args[0][0]
-        cmd_str = " ".join(str(a) for a in cmd)
-        assert "pgrep" not in cmd_str
-        assert "powershell" in cmd_str.lower() or "Get-CimInstance" in cmd_str
+        scp_calls = [c for c in subprocess_calls if c[0] == "scp"]
+        assert len(scp_calls) >= 1, f"Expected scp of .ps1 script, got: {subprocess_calls}"
+        ssh_calls = [c for c in subprocess_calls if c[0] == "ssh" and "powershell" in str(c)]
+        assert len(ssh_calls) >= 1, f"Expected ssh+powershell call, got: {subprocess_calls}"
 
     def test_get_claude_pid_uses_pgrep_on_linux(self):
         """Linux hosts still use pgrep (regression check)."""

@@ -2639,18 +2639,22 @@ def _send_interactive_reply(tmux_name: str, reply: str, details: QuestionDetails
 def _get_claude_pid(pane_pid: str, host: str | None = None) -> str | None:
     try:
         if _is_windows_host(host):
-            ps_cmd = (
-                f"powershell -NoProfile -Command "
-                f"\"(Get-CimInstance Win32_Process | Where-Object {{ $_.ParentProcessId -eq {pane_pid} -and $_.Name -match 'claude' }}).ProcessId\""
+            ps_script = f"(Get-CimInstance Win32_Process | Where-Object {{ $_.ParentProcessId -eq {pane_pid} -and $_.Name -match 'claude' }}).ProcessId"
+            fd, ps1_path = tempfile.mkstemp(prefix="claude-pid-", suffix=".ps1")
+            try:
+                os.write(fd, ps_script.encode())
+            finally:
+                os.close(fd)
+            _subprocess_runner.run(
+                ["scp", "-q", ps1_path, f"{host}:claude-pid-check.ps1"],
+                capture_output=True,
+                timeout=TIMEOUT_TMUX_SEND,
             )
-            result = _remote_run(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-Command",
-                    f"(Get-CimInstance Win32_Process | Where-Object {{ $_.ParentProcessId -eq {pane_pid} -and $_.Name -match 'claude' }}).ProcessId",
-                ],
-                host=host,
+            os.unlink(ps1_path)
+            result = _subprocess_runner.run(
+                ["ssh", "-o", "ConnectTimeout=8", host, "powershell", "-NoProfile", "-File", "claude-pid-check.ps1"],
+                capture_output=True,
+                text=True,
                 timeout=TIMEOUT_TMUX_SEND,
             )
         else:
@@ -7327,17 +7331,43 @@ def _ensure_workspace_trusted_remote(
     if _is_windows_host(host):
         cwd_escaped = cwd.replace("'", "''")
         ps_script = (
-            f"$p = Join-Path $env:USERPROFILE '.claude.json'; "
-            f"$d = if (Test-Path $p) {{ Get-Content $p -Raw | ConvertFrom-Json -AsHashtable }} else {{ @{{}} }}; "
-            f"if (-not $d.ContainsKey('projects')) {{ $d['projects'] = @{{}} }}; "
-            f"$e = if ($d['projects'].ContainsKey('{cwd_escaped}')) {{ $d['projects']['{cwd_escaped}'] }} else {{ @{{}} }}; "
-            f"$e['hasTrustDialogAccepted'] = $true; "
-            f"$d['projects']['{cwd_escaped}'] = $e; "
-            f"$d | ConvertTo-Json -Depth 10 | Set-Content $p; "
-            f"Write-Output 'trusted'"
+            "$p = Join-Path $env:USERPROFILE '.claude.json'\n"
+            "if (Test-Path $p) {\n"
+            "  $json = Get-Content $p -Raw | ConvertFrom-Json\n"
+            "} else {\n"
+            "  $json = [PSCustomObject]@{ projects = [PSCustomObject]@{} }\n"
+            "}\n"
+            "if (-not (Get-Member -InputObject $json -Name 'projects' -MemberType Properties)) {\n"
+            "  $json | Add-Member -NotePropertyName 'projects' -NotePropertyValue ([PSCustomObject]@{})\n"
+            "}\n"
+            f"$cwd = '{cwd_escaped}'\n"
+            "$entry = [PSCustomObject]@{ hasTrustDialogAccepted = $true }\n"
+            "if (Get-Member -InputObject $json.projects -Name $cwd -MemberType Properties) {\n"
+            "  $json.projects.$cwd = $entry\n"
+            "} else {\n"
+            "  $json.projects | Add-Member -NotePropertyName $cwd -NotePropertyValue $entry\n"
+            "}\n"
+            "$json | ConvertTo-Json -Depth 10 | Set-Content $p\n"
+            "Write-Output 'trusted'\n"
         )
         with _log_suppress(OSError, TimeoutError, tag="trust", msg=f"remote pre-trust {cwd} on {host}: "):
-            r = _remote_run(["powershell", "-NoProfile", "-Command", ps_script], host=host, timeout=TIMEOUT_TMUX_SEND)
+            fd, ps1_path = tempfile.mkstemp(prefix="trust-workspace-", suffix=".ps1")
+            try:
+                os.write(fd, ps_script.encode())
+            finally:
+                os.close(fd)
+            _subprocess_runner.run(
+                ["scp", "-q", ps1_path, f"{host}:trust-workspace.ps1"],
+                capture_output=True,
+                timeout=TIMEOUT_FILE_TRANSFER,
+            )
+            os.unlink(ps1_path)
+            r = _subprocess_runner.run(
+                ["ssh", "-o", "ConnectTimeout=8", host, "powershell", "-NoProfile", "-File", "trust-workspace.ps1"],
+                capture_output=True,
+                text=True,
+                timeout=TIMEOUT_TMUX_SEND,
+            )
             if r.returncode == 0:
                 _log(_LOG_INFO, "trust", f"remote pre-trust {cwd} on {host}: {r.stdout.strip()}")
             else:
