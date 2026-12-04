@@ -1293,6 +1293,52 @@ class GmailConnector(BaseConnector[GmailMessage]):
                 text = text[: m.start()]
         return text.strip()
 
+    _ON_WROTE_RE = re.compile(
+        r"(?:^|\n)[> ]*On .{10,250}? wrote:\s*\n",
+        re.MULTILINE | re.DOTALL,
+    )
+
+    @staticmethod
+    def _unquote_lines(text: str) -> str:
+        lines = []
+        for line in text.split("\n"):
+            while line.startswith("> ") or line == ">":
+                line = line[2:] if line.startswith("> ") else line[1:]
+            lines.append(line)
+        return "\n".join(lines)
+
+    def _chronological_thread(self, text: str) -> str | None:
+        """Parse email reply chain, return chronological (oldest-first) with > quoting."""
+        splits = list(self._ON_WROTE_RE.finditer(text))
+        if not splits:
+            return None
+        messages: list[tuple[str, str]] = []
+        newest_body = text[: splits[0].start()].strip()
+        for i, m in enumerate(splits):
+            header = self._unquote_lines(m.group().strip())
+            start = m.end()
+            end = splits[i + 1].start() if i + 1 < len(splits) else len(text)
+            body = self._unquote_lines(text[start:end].strip())
+            body = re.sub(r"\n{3,}", "\n\n", body)
+            inner = list(self._ON_WROTE_RE.finditer(body))
+            if inner:
+                body = body[: inner[0].start()].strip()
+            messages.append((header, body))
+        messages.reverse()
+        depth = len(messages)
+        parts: list[str] = []
+        for i, (header, body) in enumerate(messages):
+            level = depth - i
+            prefix = "> " * level
+            header_lines = header.split("\n")
+            quoted_header = "\n".join(prefix + hl for hl in header_lines)
+            quoted_body = "\n".join(prefix + line if line.strip() else prefix.rstrip() for line in body.split("\n"))
+            parts.append(quoted_header + "\n" + quoted_body)
+        if newest_body:
+            parts.append(newest_body)
+        result = "\n\n".join(parts)
+        return _truncate(result, 3000)
+
     def _detect_forward_split(self, body: str) -> tuple[str | None, str | None]:
         gmail_marker = "---------- Forwarded message ---------"
         if gmail_marker in body:
@@ -1333,8 +1379,12 @@ class GmailConnector(BaseConnector[GmailMessage]):
             plain_parts.append(f"--- Forwarded: {subject} ---")
             plain_parts.append(forwarded_content)
             return "\n".join(html_parts), "\n".join(plain_parts)
-        body = self._strip_reply_chain(body)
-        body = _truncate(body)
+        chrono = self._chronological_thread(body)
+        if chrono:
+            body = chrono
+        else:
+            body = self._strip_reply_chain(body)
+            body = _truncate(body)
         html = f"📧 <b>{_escape_html(subject)}</b>{thread_tag}\n\n{_escape_html(body)}"
         plain = f"manager (via email):{thread_tag} {body}"
         return html, plain
