@@ -639,3 +639,135 @@ class TestTeleportPreflightWindows:
             )
         # Should not crash — returns list of failures (may be empty if no scripts exist)
         assert isinstance(fails, list)
+
+
+class TestClaudeMdSync:
+    """Tests for CLAUDE.md auto-deploy during teleport."""
+
+    def test_resolve_machine_claude_md_by_name(self, tmp_path: Path) -> None:
+        import bridge
+
+        machines_dir = tmp_path / "machines"
+        machines_dir.mkdir()
+        (machines_dir / "mac-mini.md").write_text("# Mac Mini")
+        with patch.object(bridge, "_MACHINE_CLAUDE_MD_DIR", machines_dir):
+            with patch(
+                "bridge.get_machine_catalog",
+                return_value={
+                    "macmini": type(
+                        "M", (), {"ssh_target": "mac-host", "os_family": "darwin", "home_root": "/Users/x"}
+                    )(),
+                },
+            ):
+                result = bridge._resolve_machine_claude_md("mac-host")
+                assert result is not None
+                assert result.name == "mac-mini.md"  # matched via _MACHINE_CLAUDE_MD_MAP["macmini"]
+
+    def test_resolve_machine_claude_md_by_os_family(self, tmp_path: Path) -> None:
+        import bridge
+
+        machines_dir = tmp_path / "machines"
+        machines_dir.mkdir()
+        (machines_dir / "windows.md").write_text("# Windows")
+        with patch.object(bridge, "_MACHINE_CLAUDE_MD_DIR", machines_dir):
+            with patch(
+                "bridge.get_machine_catalog",
+                return_value={
+                    "triassic-6": type(
+                        "M", (), {"ssh_target": "windows-triassic-6", "os_family": "windows", "home_root": "C:/Users/x"}
+                    )(),
+                },
+            ):
+                result = bridge._resolve_machine_claude_md("windows-triassic-6")
+                assert result is not None
+                assert result.name == "windows.md"
+
+    def test_sync_deploys_missing(self, tmp_path: Path) -> None:
+        import bridge
+
+        machines_dir = tmp_path / "machines"
+        machines_dir.mkdir()
+        (machines_dir / "windows.md").write_text("# Windows machine instructions")
+        notifications: list[str] = []
+        with (
+            patch.object(bridge, "_MACHINE_CLAUDE_MD_DIR", machines_dir),
+            patch(
+                "bridge.get_machine_catalog",
+                return_value={
+                    "triassic-6": type(
+                        "M", (), {"ssh_target": "windows-triassic-6", "os_family": "windows", "home_root": "C:/Users/x"}
+                    )(),
+                },
+            ),
+            patch("bridge._remote_run", return_value=type("R", (), {"returncode": 1, "stdout": "", "stderr": ""})()),
+            patch(
+                "bridge._subprocess_runner",
+                type(
+                    "R", (), {"run": lambda *a, **kw: type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()}
+                )(),
+            ),
+            patch("bridge.teleport_notify", side_effect=lambda _cid, msg: notifications.append(msg)),
+        ):
+            bridge._sync_machine_claude_md("windows-triassic-6", True, 123)
+        assert any("Deploying" in n for n in notifications)
+
+    def test_sync_skips_matching_hash(self, tmp_path: Path) -> None:
+        import bridge
+        import hashlib
+
+        machines_dir = tmp_path / "machines"
+        machines_dir.mkdir()
+        content = b"# Windows machine instructions"
+        (machines_dir / "windows.md").write_bytes(content)
+        local_hash = hashlib.md5(content).hexdigest()
+        notifications: list[str] = []
+        with (
+            patch.object(bridge, "_MACHINE_CLAUDE_MD_DIR", machines_dir),
+            patch(
+                "bridge.get_machine_catalog",
+                return_value={
+                    "triassic-6": type(
+                        "M", (), {"ssh_target": "windows-triassic-6", "os_family": "windows", "home_root": "C:/Users/x"}
+                    )(),
+                },
+            ),
+            patch(
+                "bridge._remote_run",
+                return_value=type("R", (), {"returncode": 0, "stdout": local_hash.upper() + "\n", "stderr": ""})(),
+            ),
+            patch("bridge.teleport_notify", side_effect=lambda _cid, msg: notifications.append(msg)),
+        ):
+            bridge._sync_machine_claude_md("windows-triassic-6", True, 123)
+        assert not notifications  # no deploy, no warning
+
+    def test_sync_updates_different_hash(self, tmp_path: Path) -> None:
+        import bridge
+
+        machines_dir = tmp_path / "machines"
+        machines_dir.mkdir()
+        (machines_dir / "windows.md").write_text("# Updated instructions")
+        notifications: list[str] = []
+        with (
+            patch.object(bridge, "_MACHINE_CLAUDE_MD_DIR", machines_dir),
+            patch(
+                "bridge.get_machine_catalog",
+                return_value={
+                    "triassic-6": type(
+                        "M", (), {"ssh_target": "windows-triassic-6", "os_family": "windows", "home_root": "C:/Users/x"}
+                    )(),
+                },
+            ),
+            patch(
+                "bridge._remote_run",
+                return_value=type("R", (), {"returncode": 0, "stdout": "oldhash123\n", "stderr": ""})(),
+            ),
+            patch(
+                "bridge._subprocess_runner",
+                type(
+                    "R", (), {"run": lambda *a, **kw: type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()}
+                )(),
+            ),
+            patch("bridge.teleport_notify", side_effect=lambda _cid, msg: notifications.append(msg)),
+        ):
+            bridge._sync_machine_claude_md("windows-triassic-6", True, 123)
+        assert any("Updating" in n for n in notifications)

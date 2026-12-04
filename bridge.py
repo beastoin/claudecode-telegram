@@ -7761,6 +7761,71 @@ def sync_session_files_to_target(name: str, target_sessions_dir: str, target_hos
             _subprocess_runner.run(cmd, capture_output=True, timeout=TIMEOUT_REMOTE_CMD)
 
 
+_MACHINE_CLAUDE_MD_DIR = Path.home() / "team" / "ref" / "machines"
+_MACHINE_CLAUDE_MD_MAP: dict[str, str] = {
+    "vps": "vps.md",
+    "macmini": "mac-mini.md",
+}
+_OS_FAMILY_CLAUDE_MD: dict[str, str] = {
+    "windows": "windows.md",
+    "darwin": "mac-mini.md",
+    "linux": "vps.md",
+}
+
+
+def _resolve_machine_claude_md(target_host: str) -> Path | None:
+    machines = get_machine_catalog()
+    for name, m in machines.items():
+        if m.ssh_target == target_host:
+            fname = _MACHINE_CLAUDE_MD_MAP.get(name)
+            if not fname:
+                fname = _OS_FAMILY_CLAUDE_MD.get(m.os_family or "", "")
+            if fname:
+                p = _MACHINE_CLAUDE_MD_DIR / fname
+                if p.is_file():
+                    return p
+            break
+    return None
+
+
+def _sync_machine_claude_md(target_host: str, is_win: bool, chat_id: ChatId | None) -> None:
+    source = _resolve_machine_claude_md(target_host)
+    if not source:
+        teleport_notify(
+            chat_id, "⚠️ No CLAUDE.md source found for target — worker will land without machine-level instructions."
+        )
+        return
+    local_hash = hashlib.md5(source.read_bytes()).hexdigest()
+    if is_win:
+        r = _remote_run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "(Get-FileHash -Algorithm MD5 -Path (Join-Path $env:USERPROFILE '.claude/CLAUDE.md')).Hash.ToLower()",
+            ],
+            host=target_host,
+            timeout=TIMEOUT_TMUX_SEND,
+        )
+        remote_hash = r.stdout.strip().lower() if r.returncode == 0 else ""
+    else:
+        r = _remote_run(["md5sum", ".claude/CLAUDE.md"], host=target_host, timeout=TIMEOUT_TMUX_SEND)
+        remote_hash = r.stdout.split()[0] if r.returncode == 0 and r.stdout.strip() else ""
+    if remote_hash == local_hash:
+        return
+    action = "Updating" if remote_hash else "Deploying"
+    copy_cmd = (
+        ["scp", "-q", str(source), f"{target_host}:.claude/CLAUDE.md"]
+        if is_win
+        else ["rsync", "-az", str(source), f"{target_host}:.claude/CLAUDE.md"]
+    )
+    r = _subprocess_runner.run(copy_cmd, capture_output=True, text=True, timeout=TIMEOUT_TMUX_SEND)
+    if r.returncode == 0:
+        teleport_notify(chat_id, f"{action} CLAUDE.md on target (from {source.name}).")
+    else:
+        teleport_notify(chat_id, f"⚠️ Failed to deploy CLAUDE.md to target: {r.stderr[:200]}")
+
+
 def sync_credentials_to_target(target_host: str) -> None:
     local_creds = os.path.expanduser("~/.claude/.credentials.json")
     if not os.path.exists(local_creds):
@@ -9449,25 +9514,7 @@ def cmd_teleport(router: object, arg: str, chat_id: ChatId, check_only: bool = F
         hooks_missing = r.returncode != 0
     if hooks_missing:
         teleport_notify(chat_id, "Hooks missing on target — will install during teleport.")
-    if is_win:
-        cr = _remote_run(
-            [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                "if (Test-Path ~/.claude/CLAUDE.md) { 'exists' } else { 'missing' }",
-            ],
-            host=target_host,
-            timeout=TIMEOUT_TMUX_SEND,
-        )
-        claude_md_missing = cr.returncode != 0 or "missing" in cr.stdout
-    else:
-        cr = _remote_run(["test", "-f", ".claude/CLAUDE.md"], host=target_host, timeout=TIMEOUT_TMUX_SEND)
-        claude_md_missing = cr.returncode != 0
-    if claude_md_missing:
-        teleport_notify(
-            chat_id, "⚠️ ~/.claude/CLAUDE.md missing on target — worker will land without machine-level instructions."
-        )
+    _sync_machine_claude_md(target_host, is_win, chat_id)
     preflight_fails = run_teleport_preflight(target_host, worker_name, backend_name)  # type: ignore[arg-type]
     if preflight_fails:
         router.reply(chat_id, f"Preflight failed:\n" + "\n".join(f" - {f}" for f in preflight_fails))  # type: ignore[attr-defined]
