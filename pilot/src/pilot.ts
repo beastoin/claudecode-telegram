@@ -343,10 +343,14 @@ async function diagnoseRemote(host: string, sessionName: string): Promise<string
     return `Cannot reach ${host} — SSH connection failed`;
   }
   try {
-    await execFileAsync('ssh', ['-o', 'ConnectTimeout=3', host, `tmux has-session -t '${sessionName.replace(/'/g, "'\\''")}'`], { timeout: 5000 });
+    const hasSessionCmd: string = isWindowsHost(host)
+      ? `tmux has-session -t ${sessionName}`
+      : `tmux has-session -t '${sessionName.replace(/'/g, "'\\''")}'`;
+    await execFileAsync('ssh', ['-o', 'ConnectTimeout=3', host, hasSessionCmd], { timeout: 5000 });
   } catch {
     return `Session ${sessionName} does not exist on ${host}`;
   }
+  if (isWindowsHost(host)) return null; // PTY check is Unix-only
   try {
     const { stdout } = await execFileAsync('ssh', ['-o', 'ConnectTimeout=3', host,
       'ptys=$(sysctl -n kern.tty.ptmx_max 2>/dev/null || echo 0); used=$(lsof /dev/ptmx 2>/dev/null | tail -n+2 | wc -l | tr -d " "); echo "$used/$ptys"'
@@ -369,11 +373,27 @@ function isValidHost(host: string): boolean {
   return /^[A-Za-z0-9._-]+$/.test(host) && !host.startsWith('-');
 }
 
+function isWindowsHost(host: string): boolean {
+  return host.startsWith('windows-');
+}
+
 async function execTmux(args: string[], host?: string | null): Promise<{ stdout: string; stderr: string }> {
   if (host) {
     if (!isValidHost(host)) throw new Error(`Invalid host: ${host}`);
-    const quotedArgs: string[] = args.map((a) => `'${a.replace(/'/g, "'\\''")}'`);
-    const remoteCmd: string = `tmux ${quotedArgs.join(' ')}`;
+    let remoteCmd: string;
+    if (isWindowsHost(host)) {
+      // Windows SSH default shell is cmd.exe: single quotes are literal chars
+      // (not shell quotes), and # is not special. Use double quotes only for
+      // args with spaces; leave everything else unquoted.
+      const quotedArgs: string[] = args.map((a) => {
+        if (a.includes(' ') || a.includes('"')) return `"${a.replace(/"/g, '\\"')}"`;
+        return a;
+      });
+      remoteCmd = `tmux ${quotedArgs.join(' ')}`;
+    } else {
+      const quotedArgs: string[] = args.map((a) => `'${a.replace(/'/g, "'\\''")}'`);
+      remoteCmd = `tmux ${quotedArgs.join(' ')}`;
+    }
     return execFileAsync('ssh', ['-o', 'ConnectTimeout=3', '--', host, remoteCmd]);
   }
   return execFileAsync('tmux', args);
