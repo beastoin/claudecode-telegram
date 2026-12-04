@@ -10124,10 +10124,14 @@ class CommandRouter:
         depth = len(chain)
         for i, entry in enumerate(chain):
             text = str(entry.get("text", ""))
+            sender = str(entry.get("sender", "?"))
+            ts = entry.get("ts")
+            ts_str = time.strftime("%b %d %H:%M", time.gmtime(int(ts))) if ts else "?"
             level = depth - i
             prefix = ">" * level + " "
+            header = f"{prefix}{sender}, {ts_str}:"
             quoted = "\n".join(prefix + line if line.strip() else prefix.rstrip() for line in text.split("\n"))
-            parts.append(quoted)
+            parts.append(header + "\n" + quoted)
         return "\n\n".join(parts)
 
     def format_reply_context(self, new_text: str, context_text: str, context_ts: int | None = None) -> str:
