@@ -9973,7 +9973,7 @@ class CommandRouter:
         if warning:
             self.reply(chat_id, warning)
 
-    _mention_re = re.compile(r"(?<![a-zA-Z0-9._+\-])@([a-zA-Z0-9-]+)")
+    _mention_re = re.compile(r"(?<![a-zA-Z0-9._+\-`])@([a-zA-Z0-9-]+)")
 
     def _known_names(self) -> set[str]:
         registered = self.workers.get_registered_sessions()
