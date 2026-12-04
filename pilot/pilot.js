@@ -1564,7 +1564,8 @@ function renderGridPage({ token, slug, gridSession }) {
 async function handleHttp(req, res) {
   const urlObj = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
   const pathname = urlObj.pathname;
-  if (!isAuthorized(urlObj)) {
+  const isStaticAsset = pathname.startsWith("/dist/") || pathname === "/ghostty-vt.wasm" || pathname === "/favicon.ico";
+  if (!isStaticAsset && !isAuthorized(urlObj)) {
     sendText(res, 401, "Unauthorized");
     return;
   }
