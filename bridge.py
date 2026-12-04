@@ -7691,6 +7691,12 @@ def sync_shared_repos(target_host: str, chat_id: int | str | None = None) -> lis
             if os.path.exists(settings_src):
                 with open(settings_src) as f:
                     settings_text = f.read().replace(home, remote_home)
+                if is_win:
+                    settings_text = re.sub(
+                        r'"command"\s*:\s*"([^"]*?)(/|\\\\)\.claude(/|\\\\)hooks(/|\\\\)claudecode\.sh\s+([\w-]+)"',
+                        r'"command": "bash ~/.claude/hooks/claudecode.sh \5"',
+                        settings_text,
+                    )
                 fd, tmp = tempfile.mkstemp(suffix=".json")
                 try:
                     os.write(fd, settings_text.encode())
@@ -7716,7 +7722,25 @@ def install_hooks_on_target(target_host: str) -> list[str]:
     warnings = []
     is_win = _is_windows_host(target_host)
     try:
-        if not is_win:
+        if is_win:
+            _remote_run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "New-Item -ItemType Directory -Force -Path (Join-Path $env:USERPROFILE '.claude/hooks') | Out-Null",
+                ],
+                host=target_host,
+                timeout=TIMEOUT_REMOTE_CMD,
+            )
+            hook_src = os.path.expanduser("~/.claude/hooks/claudecode.sh")
+            if os.path.exists(hook_src):
+                _subprocess_runner.run(
+                    ["scp", "-q", hook_src, f"{target_host}:.claude/hooks/claudecode.sh"],
+                    capture_output=True,
+                    timeout=TIMEOUT_FILE_TRANSFER,
+                )
+        else:
             _remote_run(["chmod", "-R", "700", ".claude/hooks"], host=target_host)
         claude_json = os.path.expanduser("~/.claude.json")
         if os.path.exists(claude_json):

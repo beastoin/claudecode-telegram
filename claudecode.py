@@ -1451,7 +1451,19 @@ def validate_cwd(cwd: str | None, host: str | None = None) -> tuple[str, str]:
         return "", "cwd is empty"
     if host:
         try:
-            r = _remote_run(["test", "-d", normalized], host=host, timeout=TIMEOUT_REMOTE_CMD)
+            if _is_windows_host(host):
+                r = _remote_run(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-Command",
+                        f"if (Test-Path '{normalized}' -PathType Container) {{ exit 0 }} else {{ exit 1 }}",
+                    ],
+                    host=host,
+                    timeout=TIMEOUT_REMOTE_CMD,
+                )
+            else:
+                r = _remote_run(["test", "-d", normalized], host=host, timeout=TIMEOUT_REMOTE_CMD)
             if r.returncode != 0:
                 return "", f"cwd does not exist on {host}: {normalized}"
         except (subprocess.SubprocessError, OSError) as e:
