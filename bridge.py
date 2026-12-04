@@ -9362,8 +9362,9 @@ def cmd_teleport(router: object, arg: str, chat_id: ChatId, check_only: bool = F
             "(e.g., BRIDGE_PUBLIC_URL=http://100.125.36.102:8271).",
         )
         return True
+    curl_bin = "curl.exe" if is_win else "curl"
     r = _remote_run(
-        ["curl", "-sf", "--connect-timeout", "5", f"{target_bridge_url}/"],
+        [curl_bin, "-sf", "--connect-timeout", "5", f"{target_bridge_url}/"],
         host=target_host,
         timeout=TIMEOUT_REMOTE_CMD,
     )
