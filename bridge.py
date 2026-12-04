@@ -9449,6 +9449,25 @@ def cmd_teleport(router: object, arg: str, chat_id: ChatId, check_only: bool = F
         hooks_missing = r.returncode != 0
     if hooks_missing:
         teleport_notify(chat_id, "Hooks missing on target — will install during teleport.")
+    if is_win:
+        cr = _remote_run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "if (Test-Path ~/.claude/CLAUDE.md) { 'exists' } else { 'missing' }",
+            ],
+            host=target_host,
+            timeout=TIMEOUT_TMUX_SEND,
+        )
+        claude_md_missing = cr.returncode != 0 or "missing" in cr.stdout
+    else:
+        cr = _remote_run(["test", "-f", ".claude/CLAUDE.md"], host=target_host, timeout=TIMEOUT_TMUX_SEND)
+        claude_md_missing = cr.returncode != 0
+    if claude_md_missing:
+        teleport_notify(
+            chat_id, "⚠️ ~/.claude/CLAUDE.md missing on target — worker will land without machine-level instructions."
+        )
     preflight_fails = run_teleport_preflight(target_host, worker_name, backend_name)  # type: ignore[arg-type]
     if preflight_fails:
         router.reply(chat_id, f"Preflight failed:\n" + "\n".join(f" - {f}" for f in preflight_fails))  # type: ignore[attr-defined]
