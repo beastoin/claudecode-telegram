@@ -81,6 +81,32 @@ def _mock_remote_run_ok(stdout=""):
     return r
 
 
+# ── 0. _win_to_wsl_path: Windows→WSL path conversion ─────────────────────
+
+
+class TestWinToWslPath:
+    def test_drive_letter_conversion(self):
+        from claudecode import _win_to_wsl_path
+
+        assert _win_to_wsl_path("C:/Users/foo/bar") == "/mnt/c/Users/foo/bar"
+        assert _win_to_wsl_path("D:\\Projects\\test") == "/mnt/d/Projects/test"
+
+    def test_lowercase_drive(self):
+        from claudecode import _win_to_wsl_path
+
+        assert _win_to_wsl_path("c:/data") == "/mnt/c/data"
+
+    def test_unix_path_passthrough(self):
+        from claudecode import _win_to_wsl_path
+
+        assert _win_to_wsl_path("/home/claude/project") == "/home/claude/project"
+
+    def test_trailing_slash_preserved(self):
+        from claudecode import _win_to_wsl_path
+
+        assert _win_to_wsl_path("C:/Users/foo/") == "/mnt/c/Users/foo/"
+
+
 # ── 1. _remap_path: Linux→Windows path mapping ────────────────────────────
 
 
@@ -453,9 +479,8 @@ class TestInstallHooksOnboardingWindows:
 
 
 class TestScpFallbackWindows:
-    def test_rsync_working_directory_uses_scp_for_windows_target(self):
-        """rsync is not available natively on Windows.
-        rsync_working_directory must use scp -r instead."""
+    def test_rsync_working_directory_uses_wsl_rsync_for_windows_target(self):
+        """Windows targets use rsync via WSL with path conversion."""
         import bridge
 
         subprocess_calls = []
@@ -480,11 +505,14 @@ class TestScpFallbackWindows:
                 target_host="windows-triassic-6",
             )
 
-        transfer_cmds = [c for c in subprocess_calls if c[0] in ("rsync", "scp")]
-        assert len(transfer_cmds) >= 1, f"Expected scp transfer call, got: {subprocess_calls}"
-        for c in transfer_cmds:
-            assert c[0] == "scp", f"Expected scp, got {c[0]}: {c}"
-            assert "-r" in c, f"scp must use -r for directory transfer: {c}"
+        transfer_cmds = [c for c in subprocess_calls if c[0] == "rsync"]
+        assert len(transfer_cmds) >= 1, f"Expected rsync transfer call, got: {subprocess_calls}"
+        cmd = transfer_cmds[0]
+        assert "--rsync-path" in cmd, f"Windows rsync must use --rsync-path: {cmd}"
+        rp_idx = cmd.index("--rsync-path")
+        assert cmd[rp_idx + 1] == "wsl rsync", f"rsync-path must be 'wsl rsync': {cmd}"
+        dst_arg = [a for a in cmd if "windows-triassic-6:" in a][0]
+        assert "/mnt/c/" in dst_arg, f"Windows path must be converted to WSL mount: {dst_arg}"
 
     def test_rsync_working_directory_still_uses_rsync_for_linux(self):
         """Linux targets still use rsync (regression check)."""
@@ -554,21 +582,24 @@ class TestScpFallbackWindows:
 
 
 class TestPreflightToolCheckWindows:
-    def test_preflight_checks_scp_not_rsync_on_windows(self):
-        """The teleport preflight tool check must require scp (not rsync)
-        on Windows targets, because rsync is not available natively."""
+    def test_preflight_checks_wsl_rsync_on_windows(self):
+        """The teleport preflight must check rsync via WSL on Windows."""
         import bridge
 
-        resolved_tools = []
+        remote_run_calls = []
 
-        def capture_resolve_tool(tool, host):
-            resolved_tools.append(tool)
-            return f"/usr/bin/{tool}"
+        def capture_remote_run(cmd, **kwargs):
+            remote_run_calls.append(cmd)
+            r = MagicMock()
+            r.returncode = 0
+            r.stdout = "/usr/bin/rsync"
+            r.stderr = ""
+            return r
 
         with (
-            patch("bridge._remote_run", return_value=_mock_remote_run_ok()),
+            patch("bridge._remote_run", side_effect=capture_remote_run),
             patch("bridge._is_windows_host", return_value=True),
-            patch("bridge._resolve_remote_tool", side_effect=capture_resolve_tool),
+            patch("bridge._resolve_remote_tool", return_value="/usr/bin/tool"),
             patch("bridge.run_teleport_preflight", return_value=[]),
             patch("bridge.teleport_notify"),
             patch("bridge.BRIDGE_PUBLIC_URL", "http://100.125.36.102:8271"),
@@ -584,23 +615,27 @@ class TestPreflightToolCheckWindows:
                 check_only=True,
             )
 
-        assert "scp" in resolved_tools, f"Windows preflight should check scp, got: {resolved_tools}"
-        assert "rsync" not in resolved_tools, f"Windows preflight should NOT check rsync, got: {resolved_tools}"
+        wsl_rsync_checks = [c for c in remote_run_calls if c == ["wsl", "which", "rsync"]]
+        assert len(wsl_rsync_checks) >= 1, f"Windows preflight must check rsync via WSL, got: {remote_run_calls}"
 
     def test_preflight_checks_rsync_on_linux(self):
-        """Linux targets still require rsync (regression check)."""
+        """Linux targets check rsync via 'which rsync'."""
         import bridge
 
-        resolved_tools = []
+        remote_run_calls = []
 
-        def capture_resolve_tool(tool, host):
-            resolved_tools.append(tool)
-            return f"/usr/bin/{tool}"
+        def capture_remote_run(cmd, **kwargs):
+            remote_run_calls.append(cmd)
+            r = MagicMock()
+            r.returncode = 0
+            r.stdout = "/usr/bin/rsync"
+            r.stderr = ""
+            return r
 
         with (
-            patch("bridge._remote_run", return_value=_mock_remote_run_ok()),
+            patch("bridge._remote_run", side_effect=capture_remote_run),
             patch("bridge._is_windows_host", return_value=False),
-            patch("bridge._resolve_remote_tool", side_effect=capture_resolve_tool),
+            patch("bridge._resolve_remote_tool", return_value="/usr/bin/tool"),
             patch("bridge.run_teleport_preflight", return_value=[]),
             patch("bridge.teleport_notify"),
             patch("bridge.BRIDGE_PUBLIC_URL", "http://100.125.36.102:8271"),
@@ -616,8 +651,8 @@ class TestPreflightToolCheckWindows:
                 check_only=True,
             )
 
-        assert "rsync" in resolved_tools, f"Linux preflight should check rsync, got: {resolved_tools}"
-        assert "scp" not in resolved_tools, f"Linux preflight should NOT check scp, got: {resolved_tools}"
+        rsync_checks = [c for c in remote_run_calls if c == ["which", "rsync"]]
+        assert len(rsync_checks) >= 1, f"Linux preflight must check rsync via which, got: {remote_run_calls}"
 
 
 # ── 12. Teleport preflight scripts: don't crash on Windows ───────────────

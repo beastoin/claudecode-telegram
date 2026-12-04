@@ -82,6 +82,7 @@ from claudecode import (
     _scan_latest_session_id,
     _tmux_pane_pids,
     _which_binary,
+    _win_to_wsl_path,
     scan_session_id,
 )
 from shared import *
@@ -7471,21 +7472,11 @@ def rsync_working_directory(
         )
     else:
         _remote_run(["mkdir", "-p", target_cwd], host=target_host)
-    use_scp = (target_host and _is_windows_host(target_host)) or (source_host and _is_windows_host(source_host))
-    if use_scp:
-        src = source_cwd.rstrip("/")
-        dst = target_cwd.rstrip("/")
-        if source_host:
-            cmd = ["scp", "-r", "-q", f"{source_host}:{src}/.", dst]
-        elif target_host:
-            cmd = ["scp", "-r", "-q", f"{src}/.", f"{target_host}:{dst}"]
-        else:
-            cmd = ["scp", "-r", "-q", src, dst]
-        r = _subprocess_runner.run(cmd, capture_output=True, text=True, timeout=TIMEOUT_FULL_SYNC)
-        if r.returncode != 0:
-            _log(_LOG_WARN, "teleport", f"scp failed: cmd={cmd} rc={r.returncode} stderr={r.stderr[:500]}")
-        return r.returncode == 0
+    win_target = target_host and _is_windows_host(target_host)
+    win_source = source_host and _is_windows_host(source_host)
     cmd = ["rsync", "-az", "--update"]
+    if win_target or win_source:
+        cmd.extend(["--rsync-path", "wsl rsync"])
     gitignore_tmpfile = None
     if not full:
         with _log_suppress(
@@ -7511,6 +7502,10 @@ def rsync_working_directory(
             cmd.extend(["--exclude", excl])
     src = source_cwd.rstrip("/") + "/"
     dst = target_cwd.rstrip("/") + "/"
+    if win_source:
+        src = _win_to_wsl_path(src)
+    if win_target:
+        dst = _win_to_wsl_path(dst)
     if source_host:
         cmd.extend([f"{source_host}:{src}", dst])
     elif target_host:
@@ -7553,22 +7548,28 @@ def sync_session_transcript(
     else:
         os.makedirs(os.path.expanduser(f"~/{target_dir}"), exist_ok=True)
     jsonl = f"{session_id}.jsonl"
-    use_scp = (target_host and _is_windows_host(target_host)) or (source_host and _is_windows_host(source_host))
+    win_remote = (target_host and _is_windows_host(target_host)) or (source_host and _is_windows_host(source_host))
     for item in [jsonl, f"{session_id}/"]:
         if source_host:
             src_path = f"~/{source_dir}/{item}"
+            if win_remote:
+                remote_home = _get_remote_home(source_host)
+                src_path = _win_to_wsl_path(f"{remote_home}/{source_dir}/{item}") if remote_home else src_path
             local_dst = os.path.expanduser(f"~/{target_dir}/")
-            if use_scp:
-                cmd = ["scp", "-r", "-q", f"{source_host}:{src_path}", local_dst]
-            else:
-                cmd = ["rsync", "-az", "--update", f"{source_host}:{src_path}", local_dst]
+            cmd = ["rsync", "-az", "--update"]
+            if win_remote:
+                cmd.extend(["--rsync-path", "wsl rsync"])
+            cmd.extend([f"{source_host}:{src_path}", local_dst])
         elif target_host:
             local_src = os.path.expanduser(f"~/{source_dir}/{item}")
             dst_path = f"~/{target_dir}/"
-            if use_scp:
-                cmd = ["scp", "-r", "-q", local_src, f"{target_host}:{dst_path}"]
-            else:
-                cmd = ["rsync", "-az", "--update", local_src, f"{target_host}:{dst_path}"]
+            if win_remote:
+                remote_home = _get_remote_home(target_host)
+                dst_path = _win_to_wsl_path(f"{remote_home}/{target_dir}/") if remote_home else dst_path
+            cmd = ["rsync", "-az", "--update"]
+            if win_remote:
+                cmd.extend(["--rsync-path", "wsl rsync"])
+            cmd.extend([local_src, f"{target_host}:{dst_path}"])
         else:
             local_src = os.path.expanduser(f"~/{source_dir}/{item}")
             local_dst = os.path.expanduser(f"~/{target_dir}/")
@@ -9380,12 +9381,18 @@ def cmd_teleport(router: object, arg: str, chat_id: ChatId, check_only: bool = F
         router.reply(chat_id, f"Cannot reach {target_host} via SSH.")  # type: ignore[attr-defined]
         return True
     is_win = _is_windows_host(target_host)
-    file_tool = "scp" if is_win else "rsync"
-    required_tools = ["claude", "tmux", file_tool] + ([backend_name] if backend_name != "claude" else [])
+    required_tools = ["claude", "tmux"] + ([backend_name] if backend_name != "claude" else [])
     for tool in required_tools:
         if _resolve_remote_tool(tool, target_host) == tool:  # type: ignore[arg-type]
             router.reply(chat_id, f"{tool} not found on {target_host}. Install it first.")  # type: ignore[attr-defined]
             return True
+    if is_win:
+        r = _remote_run(["wsl", "which", "rsync"], host=target_host, timeout=TIMEOUT_REMOTE_CMD)
+    else:
+        r = _remote_run(["which", "rsync"], host=target_host, timeout=TIMEOUT_REMOTE_CMD)
+    if r.returncode != 0:
+        router.reply(chat_id, f"rsync not found on {target_host}{' (checked WSL)' if is_win else ''}. Install it first.")  # type: ignore[attr-defined]
+        return True
     tmux_name = f"{router.workers.tmux_prefix}{worker_name}"  # type: ignore[attr-defined]
     if is_win:
         r = _remote_run(

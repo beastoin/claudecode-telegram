@@ -351,6 +351,13 @@ def _is_windows_host(host: str | None) -> bool:
     return _get_host_os_family(host) == "windows"
 
 
+def _win_to_wsl_path(path: str) -> str:
+    if len(path) >= 2 and path[1] == ":":
+        drive = path[0].lower()
+        return "/mnt/" + drive + path[2:].replace("\\", "/")
+    return path.replace("\\", "/")
+
+
 def _resolve_remote_tool(tool: str, host: str) -> str:
     key = f"{host}:{tool}"
     with remote_cache.lock:
