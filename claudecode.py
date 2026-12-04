@@ -627,7 +627,7 @@ watchdog = WorkerWatchdogState()
 learning_reminders = LearningReminderState()
 host_health = HostHealthState()
 worker_manager = None
-LEARNING_REMINDER_RESPONSE_THRESHOLD = 15
+LEARNING_REMINDER_RESPONSE_THRESHOLD = 30
 LEARNING_REMINDER_IDLE_HOURS = 6
 
 
