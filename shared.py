@@ -680,7 +680,7 @@ class RelayChannelDict(TypedDict):
 
 # --- Core ---
 
-VERSION = "0.53.2"
+VERSION = "0.53.3"
 
 
 def _str_field(d: Mapping[str, object], key: str, default: str = "") -> str:
@@ -1240,6 +1240,62 @@ def _build_app_context() -> AppContext:
         webhook_secret=WEBHOOK_SECRET,
         transport_mode=TRANSPORT_MODE,
     )
+
+
+class MessageWAL:
+    """Write-ahead log for Telegram updates — zero message loss on restart."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._lock = threading.Lock()
+        self._pending: dict[int, dict] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if not self._path.exists():
+            return
+        try:
+            with open(self._path) as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        entry = _json_log.loads(line)
+                    except (ValueError, _json_log.JSONDecodeError):
+                        continue
+                    uid = entry.get("update_id", 0)
+                    if uid:
+                        self._pending[uid] = entry
+        except OSError:
+            pass
+
+    def _flush(self) -> None:
+        tmp = self._path.with_suffix(".tmp")
+        with open(tmp, "w") as f:
+            for entry in self._pending.values():
+                f.write(_json_log.dumps(entry, separators=(",", ":")) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self._path)
+
+    def write(self, update: dict) -> None:
+        uid = update.get("update_id", 0)
+        if not uid:
+            return
+        with self._lock:
+            self._pending[uid] = update
+            self._flush()
+
+    def ack(self, update_id: int) -> None:
+        with self._lock:
+            if update_id in self._pending:
+                del self._pending[update_id]
+                self._flush()
+
+    def pending(self) -> list[dict]:
+        with self._lock:
+            return sorted(self._pending.values(), key=lambda u: u.get("update_id", 0))
 
 
 _CLAUDE_JSON_PATH = Path.home() / ".claude.json"

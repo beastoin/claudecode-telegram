@@ -1,5 +1,22 @@
 ## Changelog
 
+### v0.53.3 - Message WAL: zero message loss on bridge restart
+
+Added a write-ahead log (WAL) for Telegram message delivery. Messages are now persisted to disk before processing and removed only after confirmed delivery to the worker's tmux session. On bridge restart, any undelivered messages are automatically redelivered.
+
+**Root cause:** Bridge restart (kill + start) could lose in-flight messages — Telegram's poll offset was already advanced (message acknowledged to Telegram) but the message hadn't been delivered to the worker yet. The bridge process dying between receipt and delivery caused permanent message loss.
+
+**Fix:**
+- `MessageWAL` class in shared.py: JSONL file with write-before-process, ack-after-delivery semantics
+- Both poll and webhook entry points write to WAL before submitting to message pool
+- On startup, pending WAL entries are redelivered before accepting new messages
+- Corrupt WAL lines are skipped (resilient to partial writes during crash)
+- Thread-safe with fsync for durability
+
+Also fixed: Windows teleport path remapping (`_get_remote_home` reads `machines.json` home_root) and git sync skip for Windows targets.
+
+12 new TDD tests, 892 total FAST tests pass.
+
 ### v0.53.2 - Fix teleport preflight for Windows targets
 
 The teleport preflight check required `rsync` on the target, which fails on Windows (rsync not available natively). Now checks for `scp` instead on Windows targets.

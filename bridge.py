@@ -10462,8 +10462,11 @@ class Handler(BaseHTTPRequestHandler):
                 f"update_id={update.get('update_id')}, types={update_types}, text={repr(text[:50]) if text else '(none)'}",
             )
             if "message" in update:
+                if _message_wal is not None:
+                    _message_wal.write(update)
 
                 def _safe_handle(upd: TelegramUpdate) -> None:
+                    uid = upd.get("update_id", 0)
                     with _log_suppress(
                         json.JSONDecodeError,
                         KeyError,
@@ -10475,6 +10478,8 @@ class Handler(BaseHTTPRequestHandler):
                         exc_info=True,
                     ):
                         command_router.handle_message(upd)  # type: ignore[union-attr]
+                    if _message_wal is not None:
+                        _message_wal.ack(uid)
 
                 _message_pool.submit(_safe_handle, update)
         except (json.JSONDecodeError, KeyError) as e:
@@ -11901,6 +11906,7 @@ except ImportError as e:
     GMAIL_IMPORT_ERROR = e
     GITHUB_IMPORT_ERROR = e
 _message_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="msg")
+_message_wal: MessageWAL | None = None
 _task_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="task")
 
 # ── Hook response debounce ──────────────────────────────────────────────────
@@ -12308,10 +12314,30 @@ def main() -> None:
     tunnel_config = _build_tunnel_config()
     if tunnel_config.mode != "none" and BOT_TOKEN:
 
+        global _message_wal
+        _message_wal = MessageWAL(NODE_DIR / "pending_updates.jsonl")
+
+        def _redeliver_pending() -> None:
+            pending = _message_wal.pending()
+            if pending:
+                _log(_LOG_INFO, "wal", f"Redelivering {len(pending)} pending message(s) from WAL")
+                for upd in pending:
+                    uid = upd.get("update_id", 0)
+                    _log(_LOG_INFO, "wal", f"Redelivering update_id={uid}")
+                    try:
+                        command_router.handle_message(upd)  # type: ignore[union-attr]
+                        _message_wal.ack(uid)
+                    except Exception as e:
+                        _log(_LOG_ERROR, "wal", f"Redeliver failed update_id={uid}: {e}", exc=e)
+
+        _redeliver_pending()
+
         def _tunnel_on_update(update: dict[str, object]) -> None:
             if "message" in update:
+                _message_wal.write(update)
 
                 def _safe_handle(upd: dict[str, object]) -> None:
+                    uid = upd.get("update_id", 0)
                     with _log_suppress(
                         json.JSONDecodeError,
                         KeyError,
@@ -12325,6 +12351,7 @@ def main() -> None:
                         exc_info=True,
                     ):
                         command_router.handle_message(upd)  # type: ignore[union-attr]
+                    _message_wal.ack(uid)
 
                 _message_pool.submit(_safe_handle, update)
 
