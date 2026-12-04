@@ -550,7 +550,77 @@ class TestScpFallbackWindows:
             assert c[0] == "scp", f"Expected scp for Windows, got {c[0]}: {c}"
 
 
-# ── 11. Teleport preflight: check Windows target has rsync or scp ─────────
+# ── 11. Teleport preflight: scp instead of rsync in tool check ────────────
+
+
+class TestPreflightToolCheckWindows:
+    def test_preflight_checks_scp_not_rsync_on_windows(self):
+        """The teleport preflight tool check must require scp (not rsync)
+        on Windows targets, because rsync is not available natively."""
+        import bridge
+
+        resolved_tools = []
+
+        def capture_resolve_tool(tool, host):
+            resolved_tools.append(tool)
+            return f"/usr/bin/{tool}"
+
+        with (
+            patch("bridge._remote_run", return_value=_mock_remote_run_ok()),
+            patch("bridge._is_windows_host", return_value=True),
+            patch("bridge._resolve_remote_tool", side_effect=capture_resolve_tool),
+            patch("bridge.run_teleport_preflight", return_value=[]),
+            patch("bridge.teleport_notify"),
+            patch("bridge.BRIDGE_PUBLIC_URL", "http://100.125.36.102:8271"),
+            patch("bridge._teleport_preflight_common", return_value={"host": ""}),
+            patch("bridge.get_machine_catalog", return_value={}),
+        ):
+            mock_router = MagicMock()
+            mock_router.workers.tmux_prefix = "claude-"
+            bridge.cmd_teleport(
+                router=mock_router,
+                arg="testworker windows-triassic-6",
+                chat_id=12345,
+                check_only=True,
+            )
+
+        assert "scp" in resolved_tools, f"Windows preflight should check scp, got: {resolved_tools}"
+        assert "rsync" not in resolved_tools, f"Windows preflight should NOT check rsync, got: {resolved_tools}"
+
+    def test_preflight_checks_rsync_on_linux(self):
+        """Linux targets still require rsync (regression check)."""
+        import bridge
+
+        resolved_tools = []
+
+        def capture_resolve_tool(tool, host):
+            resolved_tools.append(tool)
+            return f"/usr/bin/{tool}"
+
+        with (
+            patch("bridge._remote_run", return_value=_mock_remote_run_ok()),
+            patch("bridge._is_windows_host", return_value=False),
+            patch("bridge._resolve_remote_tool", side_effect=capture_resolve_tool),
+            patch("bridge.run_teleport_preflight", return_value=[]),
+            patch("bridge.teleport_notify"),
+            patch("bridge.BRIDGE_PUBLIC_URL", "http://100.125.36.102:8271"),
+            patch("bridge._teleport_preflight_common", return_value={"host": ""}),
+            patch("bridge.get_machine_catalog", return_value={}),
+        ):
+            mock_router = MagicMock()
+            mock_router.workers.tmux_prefix = "claude-"
+            bridge.cmd_teleport(
+                router=mock_router,
+                arg="testworker linux-host",
+                chat_id=12345,
+                check_only=True,
+            )
+
+        assert "rsync" in resolved_tools, f"Linux preflight should check rsync, got: {resolved_tools}"
+        assert "scp" not in resolved_tools, f"Linux preflight should NOT check scp, got: {resolved_tools}"
+
+
+# ── 12. Teleport preflight scripts: don't crash on Windows ───────────────
 
 
 class TestTeleportPreflightWindows:

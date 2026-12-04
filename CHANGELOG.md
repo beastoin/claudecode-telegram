@@ -1,5 +1,13 @@
 ## Changelog
 
+### v0.53.2 - Fix teleport preflight for Windows targets
+
+The teleport preflight check required `rsync` on the target, which fails on Windows (rsync not available natively). Now checks for `scp` instead on Windows targets.
+
+Also fixed: preflight `test -f` and `bash -c` calls replaced with PowerShell equivalents for Windows targets (credential check, hooks check, tmux session check).
+
+2 new TDD tests, 880 total FAST tests pass.
+
 ### v0.53.1 - Teleport-to-Windows support
 
 Complete the Windows worker support by enabling teleport TO Windows hosts. All teleport pipeline functions now detect `os_family: "windows"` and use PowerShell equivalents instead of bash/Unix commands.

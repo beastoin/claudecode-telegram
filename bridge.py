@@ -9326,17 +9326,31 @@ def cmd_teleport(router: object, arg: str, chat_id: ChatId, check_only: bool = F
     if r.returncode != 0:
         router.reply(chat_id, f"Cannot reach {target_host} via SSH.")  # type: ignore[attr-defined]
         return True
-    required_tools = ["claude", "tmux", "rsync"] + ([backend_name] if backend_name != "claude" else [])
+    is_win = _is_windows_host(target_host)
+    file_tool = "scp" if is_win else "rsync"
+    required_tools = ["claude", "tmux", file_tool] + ([backend_name] if backend_name != "claude" else [])
     for tool in required_tools:
         if _resolve_remote_tool(tool, target_host) == tool:  # type: ignore[arg-type]
             router.reply(chat_id, f"{tool} not found on {target_host}. Install it first.")  # type: ignore[attr-defined]
             return True
     tmux_name = f"{router.workers.tmux_prefix}{worker_name}"  # type: ignore[attr-defined]
-    r = _remote_run(
-        ["bash", "-c", f"tmux has-session -t {tmux_name} 2>/dev/null && echo exists || echo none"],
-        host=target_host,
-        timeout=TIMEOUT_TMUX_SEND,
-    )
+    if is_win:
+        r = _remote_run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                f"if (tmux has-session -t {tmux_name} 2>$null) {{ 'exists' }} else {{ 'none' }}",
+            ],
+            host=target_host,
+            timeout=TIMEOUT_TMUX_SEND,
+        )
+    else:
+        r = _remote_run(
+            ["bash", "-c", f"tmux has-session -t {tmux_name} 2>/dev/null && echo exists || echo none"],
+            host=target_host,
+            timeout=TIMEOUT_TMUX_SEND,
+        )
     if r.returncode == 0 and "exists" in r.stdout:
         teleport_notify(chat_id, f"⚠️ tmux session '{tmux_name}' already exists on {target_host} — will be replaced.")
     target_bridge_url = BRIDGE_PUBLIC_URL or BRIDGE_URL
@@ -9360,21 +9374,51 @@ def cmd_teleport(router: object, arg: str, chat_id: ChatId, check_only: bool = F
             f"Ensure BRIDGE_BIND=0.0.0.0 and network connectivity.",
         )
         return True
-    r = _remote_run(
-        ["test", "-f", ".claude/.credentials.json"],
-        host=target_host,
-        timeout=TIMEOUT_TMUX_SEND,
-    )
-    if r.returncode != 0:
+    if is_win:
+        r = _remote_run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "if (Test-Path (Join-Path $env:USERPROFILE '.claude/.credentials.json')) { 'found' } else { 'missing' }",
+            ],
+            host=target_host,
+            timeout=TIMEOUT_TMUX_SEND,
+        )
+        creds_missing = r.returncode != 0 or "missing" in r.stdout
+    else:
+        r = _remote_run(
+            ["test", "-f", ".claude/.credentials.json"],
+            host=target_host,
+            timeout=TIMEOUT_TMUX_SEND,
+        )
+        creds_missing = r.returncode != 0
+    if creds_missing:
         local_creds = os.path.expanduser("~/.claude/.credentials.json")
         if os.path.exists(local_creds):
-            _remote_run(["mkdir", "-p", ".claude"], host=target_host)
-            _subprocess_runner.run(
-                ["rsync", "-az", local_creds, f"{target_host}:.claude/.credentials.json"],
-                capture_output=True,
-                timeout=TIMEOUT_REMOTE_CMD,
-            )
-            _remote_run(["chmod", "600", ".claude/.credentials.json"], host=target_host)
+            if is_win:
+                _remote_run(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-Command",
+                        "New-Item -ItemType Directory -Force -Path (Join-Path $env:USERPROFILE '.claude') | Out-Null",
+                    ],
+                    host=target_host,
+                )
+                _subprocess_runner.run(
+                    ["scp", "-q", local_creds, f"{target_host}:.claude/.credentials.json"],
+                    capture_output=True,
+                    timeout=TIMEOUT_REMOTE_CMD,
+                )
+            else:
+                _remote_run(["mkdir", "-p", ".claude"], host=target_host)
+                _subprocess_runner.run(
+                    ["rsync", "-az", local_creds, f"{target_host}:.claude/.credentials.json"],
+                    capture_output=True,
+                    timeout=TIMEOUT_REMOTE_CMD,
+                )
+                _remote_run(["chmod", "600", ".claude/.credentials.json"], host=target_host)
             teleport_notify(chat_id, "Synced credentials to target.")
         else:
             router.reply(  # type: ignore[attr-defined]
@@ -9382,12 +9426,26 @@ def cmd_teleport(router: object, arg: str, chat_id: ChatId, check_only: bool = F
                 f"No Claude credentials on {target_host} or locally. " f"Run: ssh {target_host} claude login",
             )
             return True
-    r = _remote_run(
-        ["test", "-f", ".claude/hooks/claudecode.sh"],
-        host=target_host,
-        timeout=TIMEOUT_TMUX_SEND,
-    )
-    if r.returncode != 0:
+    if is_win:
+        r = _remote_run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "if (Test-Path (Join-Path $env:USERPROFILE '.claude/hooks/claudecode.sh')) { 'found' } else { 'missing' }",
+            ],
+            host=target_host,
+            timeout=TIMEOUT_TMUX_SEND,
+        )
+        hooks_missing = r.returncode != 0 or "missing" in r.stdout
+    else:
+        r = _remote_run(
+            ["test", "-f", ".claude/hooks/claudecode.sh"],
+            host=target_host,
+            timeout=TIMEOUT_TMUX_SEND,
+        )
+        hooks_missing = r.returncode != 0
+    if hooks_missing:
         teleport_notify(chat_id, "Hooks missing on target — will install during teleport.")
     preflight_fails = run_teleport_preflight(target_host, worker_name, backend_name)  # type: ignore[arg-type]
     if preflight_fails:
