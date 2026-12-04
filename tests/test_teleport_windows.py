@@ -647,9 +647,9 @@ class TestClaudeMdSync:
     def test_resolve_machine_claude_md_by_name(self, tmp_path: Path) -> None:
         import bridge
 
-        machines_dir = tmp_path / "machines"
+        machines_dir = tmp_path / "generated"
         machines_dir.mkdir()
-        (machines_dir / "mac-mini.md").write_text("# Mac Mini")
+        (machines_dir / "macmini.md").write_text("# Mac Mini")
         with patch.object(bridge, "_MACHINE_CLAUDE_MD_DIR", machines_dir):
             with patch(
                 "bridge.get_machine_catalog",
@@ -661,14 +661,14 @@ class TestClaudeMdSync:
             ):
                 result = bridge._resolve_machine_claude_md("mac-host")
                 assert result is not None
-                assert result.name == "mac-mini.md"  # matched via _MACHINE_CLAUDE_MD_MAP["macmini"]
+                assert result.name == "macmini.md"
 
-    def test_resolve_machine_claude_md_by_os_family(self, tmp_path: Path) -> None:
+    def test_resolve_machine_claude_md_direct_mapping(self, tmp_path: Path) -> None:
         import bridge
 
-        machines_dir = tmp_path / "machines"
+        machines_dir = tmp_path / "generated"
         machines_dir.mkdir()
-        (machines_dir / "windows.md").write_text("# Windows")
+        (machines_dir / "triassic-6.md").write_text("# Windows triassic-6")
         with patch.object(bridge, "_MACHINE_CLAUDE_MD_DIR", machines_dir):
             with patch(
                 "bridge.get_machine_catalog",
@@ -680,14 +680,14 @@ class TestClaudeMdSync:
             ):
                 result = bridge._resolve_machine_claude_md("windows-triassic-6")
                 assert result is not None
-                assert result.name == "windows.md"
+                assert result.name == "triassic-6.md"
 
     def test_sync_deploys_missing(self, tmp_path: Path) -> None:
         import bridge
 
         machines_dir = tmp_path / "machines"
         machines_dir.mkdir()
-        (machines_dir / "windows.md").write_text("# Windows machine instructions")
+        (machines_dir / "triassic-6.md").write_text("# Windows machine instructions")
         notifications: list[str] = []
         with (
             patch.object(bridge, "_MACHINE_CLAUDE_MD_DIR", machines_dir),
@@ -718,7 +718,7 @@ class TestClaudeMdSync:
         machines_dir = tmp_path / "machines"
         machines_dir.mkdir()
         content = b"# Windows machine instructions"
-        (machines_dir / "windows.md").write_bytes(content)
+        (machines_dir / "triassic-6.md").write_bytes(content)
         local_hash = hashlib.md5(content).hexdigest()
         notifications: list[str] = []
         with (
@@ -745,7 +745,7 @@ class TestClaudeMdSync:
 
         machines_dir = tmp_path / "machines"
         machines_dir.mkdir()
-        (machines_dir / "windows.md").write_text("# Updated instructions")
+        (machines_dir / "triassic-6.md").write_text("# Updated instructions")
         notifications: list[str] = []
         with (
             patch.object(bridge, "_MACHINE_CLAUDE_MD_DIR", machines_dir),

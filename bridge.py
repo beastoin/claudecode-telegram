@@ -7761,29 +7761,16 @@ def sync_session_files_to_target(name: str, target_sessions_dir: str, target_hos
             _subprocess_runner.run(cmd, capture_output=True, timeout=TIMEOUT_REMOTE_CMD)
 
 
-_MACHINE_CLAUDE_MD_DIR = Path.home() / "team" / "ref" / "machines"
-_MACHINE_CLAUDE_MD_MAP: dict[str, str] = {
-    "vps": "vps.md",
-    "macmini": "mac-mini.md",
-}
-_OS_FAMILY_CLAUDE_MD: dict[str, str] = {
-    "windows": "windows.md",
-    "darwin": "mac-mini.md",
-    "linux": "vps.md",
-}
+_MACHINE_CLAUDE_MD_DIR = Path.home() / "team" / "ref" / "machines" / "generated"
 
 
 def _resolve_machine_claude_md(target_host: str) -> Path | None:
     machines = get_machine_catalog()
     for name, m in machines.items():
         if m.ssh_target == target_host:
-            fname = _MACHINE_CLAUDE_MD_MAP.get(name)
-            if not fname:
-                fname = _OS_FAMILY_CLAUDE_MD.get(m.os_family or "", "")
-            if fname:
-                p = _MACHINE_CLAUDE_MD_DIR / fname
-                if p.is_file():
-                    return p
+            p = _MACHINE_CLAUDE_MD_DIR / f"{name}.md"
+            if p.is_file():
+                return p
             break
     return None
 
