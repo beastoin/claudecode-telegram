@@ -1302,9 +1302,8 @@ class GmailConnector(BaseConnector[GmailMessage]):
     def _unquote_lines(text: str) -> str:
         lines = []
         for line in text.split("\n"):
-            while line.startswith("> ") or line == ">":
-                line = line[2:] if line.startswith("> ") else line[1:]
-            lines.append(line)
+            stripped = re.sub(r"^(?:>\s*)+", "", line)
+            lines.append(stripped)
         return "\n".join(lines)
 
     def _chronological_thread(self, text: str) -> str | None:
@@ -1326,9 +1325,10 @@ class GmailConnector(BaseConnector[GmailMessage]):
             messages.append((header, body))
         messages.reverse()
         depth = len(messages)
+        max_depth = 3
         parts: list[str] = []
         for i, (header, body) in enumerate(messages):
-            level = depth - i
+            level = min(depth - i, max_depth)
             prefix = ">" * level + " "
             header_lines = header.split("\n")
             quoted_header = "\n".join(prefix + hl for hl in header_lines)
@@ -10127,7 +10127,7 @@ class CommandRouter:
             sender = str(entry.get("sender", "?"))
             ts = entry.get("ts")
             ts_str = time.strftime("%b %d %H:%M", time.gmtime(int(ts))) if ts else "?"
-            level = depth - i
+            level = min(depth - i, 3)
             prefix = ">" * level + " "
             header = f"{prefix}{sender}, {ts_str}:"
             quoted = "\n".join(prefix + line if line.strip() else prefix.rstrip() for line in text.split("\n"))
