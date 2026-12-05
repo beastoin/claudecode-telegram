@@ -8,7 +8,7 @@ SHELL := /bin/bash
 TEST_ENV := $(HOME)/.config/claudecode-telegram/test.env
 PROD_ENV := $(HOME)/.config/claudecode-telegram/prod.env
 NODE ?= prod
-TRIASSIC4_HOST := triassic-4
+TRIASSIC4_HOST := dedicated-ubuntu-triassic-4
 TRIASSIC4_USER := bridge-test
 TRIASSIC4_PYTHON := python3.12
 
