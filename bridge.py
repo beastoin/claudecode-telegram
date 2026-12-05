@@ -7279,6 +7279,8 @@ def cmd_restart(router: CommandRouter, chat_id: int, args: str = "") -> bool:
     args = (args or "").strip()
     clean = False
     force = False
+    if "," in args:
+        args = " ".join(t.strip() for t in args.split(",") if t.strip())
     tokens = args.split()
     remaining = []
     for t in tokens:
