@@ -94,6 +94,7 @@ from shared import (
     _LOG_ERROR,
     _LOG_INFO,
     _LOG_WARN,
+    _MESSAGE_TRIGGERS_PATH,
     _app_context,
     _bool_field,
     _bridge_url_env,
@@ -3450,7 +3451,9 @@ def _send_watchdog_alert(name: str, state: str, reason: str) -> None:
         text = f"🔴 {name} has made no progress for {age_str}.\n/restart --clean {name} (starts fresh)"
     elif state in _ALERT_TEMPLATES:
         icon, msg, cmd = _ALERT_TEMPLATES[state]
-        text = f"{icon} {name} {msg}.\n{cmd} {name}"
+        exit_match = re.search(r"exit=(\S+)", reason) if state == "EXITED" else None
+        exit_detail = f" (exit code {exit_match.group(1)})" if exit_match else ""
+        text = f"{icon} {name} {msg}{exit_detail}.\n{cmd} {name}"
     else:
         text = f"{name}: {state} ({reason}). Check /team"
     eid = _alert_log_append("fire", f"worker:{name}", state=state, reason=reason[:200], desc=text.splitlines()[0])
@@ -3751,6 +3754,7 @@ def _watchdog_update_probe_failures(registered_names: set[str], probe_failed: bo
 
 
 _host_last_reprobe: dict[str, float] = {}
+_remote_dead_panes: dict[str, tuple[str, str]] = {}
 
 
 def _watchdog_probe_remote_hosts(
@@ -3778,13 +3782,17 @@ def _watchdog_probe_remote_hosts(
             _host_last_reprobe[host] = now
         try:
             r = _remote_run(
-                ["tmux", "list-panes", "-a", "-F", "#{session_name} #{pane_pid}"],
+                ["tmux", "list-panes", "-a", "-F", "#{session_name} #{pane_pid} #{pane_dead} #{pane_dead_status}"],
                 host=host,
                 timeout=TIMEOUT_TMUX_SEND,
             )
             if r.returncode == 0:
                 for line in r.stdout.splitlines():
                     parts = line.strip().split()
+                    if len(parts) >= 3 and parts[2] == "1":
+                        exit_status = parts[3] if len(parts) > 3 else "?"
+                        _remote_dead_panes[parts[0]] = (host, exit_status)
+                        continue
                     if len(parts) >= 2 and parts[1].isdigit():
                         remote_pane_pids[parts[0]] = parts[1]
                 _record_host_probe(host, ok=True)
@@ -3858,7 +3866,15 @@ def _watchdog_evaluate_workers(
         tmux_name = session.get("tmux", f"{TMUX_PREFIX}{name}")
         tmux_exists = tmux_present.get(name, False)
         if not tmux_exists and "tmux" not in session:
-            since = _record_worker_state(name, "EXITED", "session gone", now)
+            exit_status = None
+            dead_local = claudecode.get_dead_pane_info().get(tmux_name)
+            if dead_local is not None:
+                exit_status = dead_local
+            dead_remote = _remote_dead_panes.get(tmux_name)
+            if dead_remote is not None:
+                exit_status = dead_remote[1]
+            reason = f"session gone (exit={exit_status})" if exit_status is not None else "session gone"
+            since = _record_worker_state(name, "EXITED", reason, now)
             _handle_watchdog_transition(name, "EXITED", "session gone", since, now=now)
             continue
         if probe_failed and not tmux_exists and watchdog.consecutive_probe_failures.get(name, 0) < 3:
@@ -6355,6 +6371,11 @@ class WorkerManager:
             capture_output=True,
             timeout=TIMEOUT_TMUX_SEND,
         )
+        self._runner.run(
+            ["tmux", "set-option", "-t", tmux_name, "remain-on-exit", "on"],
+            capture_output=True,
+            timeout=TIMEOUT_TMUX_SEND,
+        )
         self._clock.sleep(DELAY_RETRY)
         startup_cwd = self._get_startup_cwd(name)
         if startup_cwd:
@@ -6585,6 +6606,11 @@ class WorkerManager:
             return False, "Could not create worker workspace"
         self._runner.run(
             ["tmux", "set-option", "-t", tmux_name, "window-size", "manual"],
+            capture_output=True,
+            timeout=TIMEOUT_TMUX_SEND,
+        )
+        self._runner.run(
+            ["tmux", "set-option", "-t", tmux_name, "remain-on-exit", "on"],
             capture_output=True,
             timeout=TIMEOUT_TMUX_SEND,
         )
@@ -7459,6 +7485,10 @@ def _ensure_workspace_trusted_remote(
 ) -> None:
 
     if not cwd:
+        if host:
+            remote_home = _get_remote_home(host)
+            if remote_home:
+                _ensure_workspace_trusted_remote(remote_home, host)
         return
     if not host:
         _ensure_workspace_trusted(cwd)
@@ -8130,6 +8160,7 @@ def start_worker_on_target(
         )
         return False
     _remote_run(["tmux", "set-option", "-t", tmux_name, "window-size", "manual"], host=target_host)
+    _remote_run(["tmux", "set-option", "-t", tmux_name, "remain-on-exit", "on"], host=target_host)
     _clock.sleep(DELAY_RETRY)
     target_sessions_dir = _remap_path(str(SESSIONS_DIR), target_host)
     if target_host and not skip_session_sync:
@@ -8241,6 +8272,9 @@ def teleport_rollback(
             )
             _remote_run(
                 ["tmux", "set-option", "-t", tmux_name, "window-size", "manual"], host=source_host, capture_output=True
+            )
+            _remote_run(
+                ["tmux", "set-option", "-t", tmux_name, "remain-on-exit", "on"], host=source_host, capture_output=True
             )
         backend = get_backend(backend_name)
         start_cmd = f'unset CLAUDECODE && {backend.start_cmd(session_id or "")}'
@@ -9228,6 +9262,57 @@ def read_checkin_note() -> str:
     except OSError as e:
         _log(_LOG_WARN, "bridge", f"Failed to read checkin note from {_CHECKIN_NOTE_PATH}: {e}")
     return ""
+
+
+_message_triggers: dict[str, str] = {}
+_message_triggers_mtime: float = 0.0
+
+
+def _load_message_triggers() -> dict[str, str]:
+    """Load message triggers from ~/team/message-triggers.json. Cached by mtime."""
+    global _message_triggers, _message_triggers_mtime
+    try:
+        if not os.path.isfile(_MESSAGE_TRIGGERS_PATH):
+            return _message_triggers
+        mtime = os.path.getmtime(_MESSAGE_TRIGGERS_PATH)
+        if mtime == _message_triggers_mtime:
+            return _message_triggers
+        raw = json.loads(Path(_MESSAGE_TRIGGERS_PATH).read_text())
+        if not isinstance(raw, dict):
+            _log(_LOG_WARN, "triggers", f"message-triggers.json must be a JSON object, got {type(raw).__name__}")
+            return _message_triggers
+        triggers: dict[str, str] = {}
+        for key, val in raw.items():
+            if not key.startswith("--"):
+                _log(_LOG_WARN, "triggers", f"Skipping trigger key '{key}' (must start with '--')")
+                continue
+            if not isinstance(val, str):
+                _log(_LOG_WARN, "triggers", f"Skipping trigger '{key}' (value must be a string)")
+                continue
+            triggers[key] = val
+        _message_triggers = triggers
+        _message_triggers_mtime = mtime
+        _log(_LOG_INFO, "triggers", f"Loaded {len(triggers)} message triggers: {', '.join(triggers.keys())}")
+    except (OSError, json.JSONDecodeError) as e:
+        _log(_LOG_WARN, "triggers", f"Failed to load message-triggers.json: {e}")
+    return _message_triggers
+
+
+def apply_message_triggers(text: str) -> tuple[str, str]:
+    """Check text for --flag suffixes. Returns (cleaned_text, trigger_note).
+
+    If a trigger matches, the flag is stripped and the trigger note is returned.
+    If no trigger matches, returns (text, "").
+    """
+    triggers = _load_message_triggers()
+    if not triggers:
+        return text, ""
+    stripped = text.rstrip()
+    for flag, note in triggers.items():
+        if stripped.endswith(flag):
+            cleaned = stripped[: -len(flag)].rstrip()
+            return cleaned, note
+    return text, ""
 
 
 def get_inbox_dir(session_name: str) -> Path:
@@ -10586,8 +10671,11 @@ class CommandRouter:
                 f"{session_name.capitalize()} is still working on the previous request. Wait for a response or use /pause.",
             )
             return
+        text, trigger_note = apply_message_triggers(text)
         if not text.startswith("Manager sent "):
             text = f"manager: {text}"
+        if trigger_note:
+            text = f"{text}\n\n{trigger_note}"
         _log(_LOG_INFO, "dispatch", f"chat_id={chat_id} -> {session_name}: {text[:50]}...")
         if backend.is_interactive and chat_id is not None:
             set_pending(session_name, chat_id)
@@ -10801,7 +10889,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_hook_response(self, body: bytes = b"") -> None:
         try:
-            data = cast(HookResponseBody, json.loads(body))
+            if isinstance(body, bytes):
+                try:
+                    body_str = body.decode("utf-8")
+                except UnicodeDecodeError:
+                    body_str = body.decode("cp1252")
+            else:
+                body_str = body
+            data = cast(HookResponseBody, json.loads(body_str))
             session_name = _str_field(data, "session")
             text = _str_field(data, "text")
             if not session_name or not text:
@@ -12491,6 +12586,12 @@ def _discover_and_configure_sessions() -> dict[str, TmuxSessionDict]:
             host = info.get("host") or get_worker_host(name)
             try:
                 if tmux_exists(tmux_name, host=host):
+                    with suppress(subprocess.TimeoutExpired, subprocess.SubprocessError, OSError):
+                        _remote_run(
+                            ["tmux", "set-option", "-t", tmux_name, "remain-on-exit", "on"],
+                            host=host,
+                            capture_output=True,
+                        )
                     try:
                         export_hook_env(tmux_name, backend_name, host=host)
                     except (subprocess.TimeoutExpired, subprocess.SubprocessError, OSError) as exc:

@@ -1,5 +1,16 @@
 ## Changelog
 
+### v0.53.4 - Fix remote restart failure when worker CWD is unset
+
+**Root cause:** Remote workers without a CWD in workers.json (nex, ivy, sui) failed to restart because `_ensure_workspace_trusted_remote()` returned early when `cwd=None`. Claude launched in `~` (home dir) without workspace trust, hit the trust prompt with "No, exit" as default, and the bridge's Enter keystrokes confirmed the exit.
+
+**Fixes:**
+- `_ensure_workspace_trusted_remote` now trusts the remote home directory when `cwd=None`
+- Message triggers: `--task` / `--tasknow` suffixes on manager messages add kanban reminders (file-based config at `~/team/message-triggers.json`, mtime-cached)
+- Hook response encoding: UTF-8 → CP1252 fallback decoding (fixes Windows-1252 em dash byte 0x97)
+- `remain-on-exit` set on all hire/restart/teleport/startup paths
+- Watchdog reports exit codes for dead panes (`exit=N` in alerts)
+
 ### v0.53.3 - Message WAL: zero message loss on bridge restart
 
 Added a write-ahead log (WAL) for Telegram message delivery. Messages are now persisted to disk before processing and removed only after confirmed delivery to the worker's tmux session. On bridge restart, any undelivered messages are automatically redelivered.

@@ -680,7 +680,7 @@ class RelayChannelDict(TypedDict):
 
 # --- Core ---
 
-VERSION = "0.53.3"
+VERSION = "0.53.4"
 
 
 def _str_field(d: Mapping[str, object], key: str, default: str = "") -> str:
@@ -1073,6 +1073,7 @@ WORKER_PIPE_ROOT = Path(f"/tmp/claudecode-telegram/{_node_name}")
 TEAM_DIR = os.path.expanduser(os.environ.get("TEAM_DIR", "~/team"))
 _CHECKIN_NOTE_PATH = os.path.join(TEAM_DIR, "checkin-note.txt")
 _LEARNING_REMINDER_PATH = os.path.join(TEAM_DIR, "learning-reminder.txt")
+_MESSAGE_TRIGGERS_PATH = os.path.join(TEAM_DIR, "message-triggers.json")
 PERSISTENCE_NOTE = "They'll stay on your team."
 STT_ENDPOINT = os.environ.get("STT_ENDPOINT", "http://100.126.187.125:10110/transcribe")
 STT_TIMEOUT = int(os.environ.get("STT_TIMEOUT", "10"))

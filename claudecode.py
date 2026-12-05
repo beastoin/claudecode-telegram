@@ -575,7 +575,7 @@ def tmux_send_escape(tmux_name: str, host: str | None = None) -> None:
 def _tmux_pane_pids(host: str | None = None) -> dict[str, str]:
     try:
         result = _remote_run(
-            ["tmux", "list-panes", "-a", "-F", "#{session_name} #{pane_pid}"],
+            ["tmux", "list-panes", "-a", "-F", "#{session_name} #{pane_pid} #{pane_dead} #{pane_dead_status}"],
             host=host,
             timeout=TIMEOUT_TMUX_SEND,
         )
@@ -586,12 +586,23 @@ def _tmux_pane_pids(host: str | None = None) -> dict[str, str]:
     pane_map = {}
     for line in result.stdout.splitlines():
         parts = line.strip().split()
-        if len(parts) < 2:
+        if len(parts) < 3:
             continue
-        session_name, pane_pid = parts[0], parts[1]
+        session_name, pane_pid, pane_dead = parts[0], parts[1], parts[2]
+        if pane_dead == "1":
+            exit_status = parts[3] if len(parts) > 3 else "?"
+            _dead_pane_info[session_name] = exit_status
+            continue
         if pane_pid.isdigit():
             pane_map[session_name] = pane_pid
     return pane_map
+
+
+_dead_pane_info: dict[str, str] = {}
+
+
+def get_dead_pane_info() -> dict[str, str]:
+    return dict(_dead_pane_info)
 
 
 class ClaudeBackend:
