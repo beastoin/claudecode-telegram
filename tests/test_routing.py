@@ -548,8 +548,12 @@ class TestSingleMediaHandling:
 
 class TestHandleCommandDispatch:
     def test_known_command_dispatches(self):
+        import subprocess
+
         router, sent = _make_router()
-        result = router.handle_command("/team", 12345, 1)
+        fake = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="")
+        with patch("claudecode._subprocess_runner.run", return_value=fake):
+            result = router.handle_command("/team", 12345, 1)
         assert result is True
 
     def test_blocked_command_rejected(self):
@@ -565,6 +569,10 @@ class TestHandleCommandDispatch:
                 )
 
     def test_command_strips_bot_suffix(self):
+        import subprocess
+
         router, sent = _make_router()
-        result = router.handle_command("/team@mybot", 12345, 1)
+        fake = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="")
+        with patch("claudecode._subprocess_runner.run", return_value=fake):
+            result = router.handle_command("/team@mybot", 12345, 1)
         assert result is True
