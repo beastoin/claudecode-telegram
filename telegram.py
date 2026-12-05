@@ -263,30 +263,33 @@ class IncomingMessage:
 def _extract_msg_text(msg: TelegramMessageDict) -> str:
     text = msg.get("text") or msg.get("caption") or ""
     if not text:
-        rich = msg.get("rich_message")
-        blocks = rich.get("blocks") if rich else None
-        if isinstance(blocks, list):
-            parts = []
-            for b in blocks:
-                if not isinstance(b, dict):
-                    continue
-                bt = b.get("text")
-                if not bt:
-                    continue
-                if isinstance(bt, str):
-                    parts.append(bt)
-                elif isinstance(bt, list):
-                    parts.append(
-                        "".join(
-                            (
-                                chunk
-                                if isinstance(chunk, str)
-                                else chunk.get("text", "") if isinstance(chunk, dict) else ""
+        try:
+            rich = msg.get("rich_message")
+            blocks = rich.get("blocks") if rich else None
+            if isinstance(blocks, list):
+                parts = []
+                for b in blocks:
+                    if not isinstance(b, dict):
+                        continue
+                    bt = b.get("text")
+                    if not bt:
+                        continue
+                    if isinstance(bt, str):
+                        parts.append(bt)
+                    elif isinstance(bt, list):
+                        parts.append(
+                            "".join(
+                                (
+                                    chunk
+                                    if isinstance(chunk, str)
+                                    else chunk.get("text", "") if isinstance(chunk, dict) else ""
+                                )
+                                for chunk in bt
                             )
-                            for chunk in bt
                         )
-                    )
-            text = "\n".join(parts)
+                text = "\n".join(parts)
+        except Exception:
+            pass
     return text
 
 

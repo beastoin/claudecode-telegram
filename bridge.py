@@ -10987,17 +10987,20 @@ class Handler(BaseHTTPRequestHandler):
 
                 def _safe_handle(upd: TelegramUpdate) -> None:
                     uid = upd.get("update_id", 0)
-                    with _log_suppress(
-                        json.JSONDecodeError,
-                        KeyError,
-                        ValueError,
-                        TypeError,
-                        level=_LOG_ERROR,
-                        tag="webhook",
-                        msg="handle_message CRASH: ",
-                        exc_info=True,
-                    ):
+                    try:
                         command_router.handle_message(upd)  # type: ignore[union-attr]
+                    except Exception as exc:
+                        _log(_LOG_ERROR, "webhook", f"handle_message CRASH: {exc}", exc=exc)
+                        try:
+                            raw_msg = upd.get("message") or {}
+                            raw_text = raw_msg.get("text") or raw_msg.get("caption") or "(no text)"
+                            if admin_chat_id and transport:
+                                transport.send_text(
+                                    admin_chat_id,
+                                    f"⚠️ Message delivery failed (bug). Your message:\n{raw_text[:200]}\n\nError: {exc}",
+                                )
+                        except Exception:
+                            pass
                     if _message_wal is not None:
                         _message_wal.ack(uid)
 
@@ -12913,19 +12916,24 @@ def main() -> None:
 
                 def _safe_handle(upd: dict[str, object]) -> None:
                     uid = upd.get("update_id", 0)
-                    with _log_suppress(
-                        json.JSONDecodeError,
-                        KeyError,
-                        ValueError,
-                        TypeError,
-                        AttributeError,
-                        OSError,
-                        level=_LOG_ERROR,
-                        tag="tunnel:poll",
-                        msg="handle_message CRASH: ",
-                        exc_info=True,
-                    ):
+                    try:
                         command_router.handle_message(upd)  # type: ignore[union-attr]
+                    except Exception as exc:
+                        _log(_LOG_ERROR, "tunnel:poll", f"handle_message CRASH: {exc}", exc=exc)
+                        try:
+                            raw_msg = upd.get("message") or {}
+                            raw_text = (
+                                (raw_msg.get("text") or raw_msg.get("caption") or "(no text)")
+                                if isinstance(raw_msg, dict)
+                                else "(no text)"
+                            )
+                            if admin_chat_id and transport:
+                                transport.send_text(
+                                    admin_chat_id,
+                                    f"⚠️ Message delivery failed (bug). Your message:\n{raw_text[:200]}\n\nError: {exc}",
+                                )
+                        except Exception:
+                            pass
                     _message_wal.ack(uid)
 
                 _message_pool.submit(_safe_handle, update)
