@@ -53,6 +53,11 @@ from typing import (
 from urllib.parse import ParseResult, parse_qs, urlparse
 from urllib.parse import quote as _urlquote
 
+try:
+    import yaml
+except ImportError:
+    yaml = None  # type: ignore[assignment]
+
 import shared as core
 from claudecode import *
 from claudecode import (
@@ -89,11 +94,13 @@ from shared import *
 from shared import (
     _CHECKIN_NOTE_PATH,
     _DEFAULT_PORTS,
+    _GENERATED_CONFIGS_DIR,
     _LEARNING_REMINDER_PATH,
     _LOG_DEBUG,
     _LOG_ERROR,
     _LOG_INFO,
     _LOG_WARN,
+    _MACHINES_CATALOG_YAML,
     _MESSAGE_TRIGGERS_PATH,
     _app_context,
     _bool_field,
@@ -1310,7 +1317,7 @@ class GmailConnector(BaseConnector[GmailMessage]):
     def _chronological_thread(self, text: str) -> str | None:
         """Parse email reply chain, return chronological (oldest-first) with > quoting."""
         splits = list(self._ON_WROTE_RE.finditer(text))
-        if not splits:
+        if len(splits) < 2:
             return None
         messages: list[tuple[str, str]] = []
         newest_body = text[: splits[0].start()].strip()
@@ -2703,7 +2710,16 @@ def _get_claude_pid(pane_pid: str, host: str | None = None) -> str | None:
             )
             os.unlink(ps1_path)
             result = _subprocess_runner.run(
-                ["ssh", "-o", "ConnectTimeout=8", host, "powershell", "-NoProfile", "-File", "claude-pid-check.ps1"],
+                [
+                    "ssh",
+                    "-o",
+                    "ConnectTimeout=8",
+                    host or "",
+                    "powershell",
+                    "-NoProfile",
+                    "-File",
+                    "claude-pid-check.ps1",
+                ],
                 capture_output=True,
                 text=True,
                 timeout=TIMEOUT_TMUX_SEND,
@@ -5154,6 +5170,131 @@ def get_machine_catalog(force_reload: bool = False) -> dict[str, Machine]:
         return dict(remote_cache.machines)
 
 
+_CONFIG_FILE_MAP: dict[str, str] = {
+    ".md": ".claude/CLAUDE.md",
+    ".settings.json": ".claude/settings.json",
+    ".config.toml": ".codex/config.toml",
+}
+
+
+def _load_catalog_ssh_map() -> dict[str, tuple[str | None, str]]:
+    """Read catalog.yaml → {machine_name: (ssh_alias_or_None, home_dir)}."""
+    result: dict[str, tuple[str | None, str]] = {}
+    if yaml is None:
+        _log(_LOG_WARN, "deploy-configs", "PyYAML not installed — cannot load catalog.yaml")
+        return result
+    try:
+        with open(_MACHINES_CATALOG_YAML) as f:
+            catalog = yaml.safe_load(f)
+        for name, info in (catalog or {}).get("machines", {}).items():
+            if not info.get("is_worker_machine", False):
+                continue
+            ssh_alias = info.get("ssh_alias") or info.get("alt_ssh_alias")
+            home_dir = info.get("home_dir", "")
+            machines = get_machine_catalog()
+            is_local = False
+            for m in machines.values():
+                if m.is_local and (m.id == name or m.ssh_target == ssh_alias):
+                    is_local = True
+                    break
+            result[name] = (None if is_local else ssh_alias, home_dir)
+    except OSError as e:
+        _log(_LOG_WARN, "deploy-configs", f"Failed to load catalog.yaml: {e}")
+    return result
+
+
+def _deploy_configs(machine_filter: str | None = None, file_filter: str | None = None) -> list[dict[str, str]]:
+    results: list[dict[str, str]] = []
+    if not os.path.isdir(_GENERATED_CONFIGS_DIR):
+        _log(_LOG_WARN, "deploy-configs", f"Generated configs dir not found: {_GENERATED_CONFIGS_DIR}")
+        return results
+    ssh_map = _load_catalog_ssh_map()
+    if not ssh_map:
+        _log(_LOG_WARN, "deploy-configs", "No worker machines found in catalog.yaml")
+        return results
+    for machine_name, (ssh_target, home_dir) in ssh_map.items():
+        if machine_filter and machine_name != machine_filter:
+            continue
+        for suffix, rel_target in _CONFIG_FILE_MAP.items():
+            if file_filter:
+                matched = False
+                for s in _CONFIG_FILE_MAP:
+                    if file_filter in s and s == suffix:
+                        matched = True
+                        break
+                if not matched:
+                    continue
+            src_name = f"{machine_name}{suffix}"
+            src_path = os.path.join(_GENERATED_CONFIGS_DIR, src_name)
+            if not os.path.isfile(src_path):
+                continue
+            target_path = f"{home_dir}/{rel_target}" if home_dir else rel_target
+            try:
+                with open(src_path, "rb") as f:
+                    src_data = f.read()
+                src_hash = hashlib.sha256(src_data).hexdigest()[:16]
+                if ssh_target:
+                    r = _remote_run(["cat", target_path], host=ssh_target, timeout=TIMEOUT_FILE_TRANSFER)
+                    remote_data = r.stdout.encode() if r.returncode == 0 else b""
+                else:
+                    try:
+                        remote_data = Path(target_path).read_bytes()
+                    except OSError:
+                        remote_data = b""
+                remote_hash = hashlib.sha256(remote_data).hexdigest()[:16]
+                if src_hash == remote_hash:
+                    results.append(
+                        {"machine": machine_name, "file": suffix.lstrip("."), "status": "skipped", "reason": "matching"}
+                    )
+                    continue
+                if ssh_target:
+                    target_dir = str(Path(target_path).parent)
+                    _remote_run(["mkdir", "-p", target_dir], host=ssh_target, timeout=TIMEOUT_TMUX_SEND)
+                    fd, tmp = tempfile.mkstemp(prefix="deploy-cfg-")
+                    try:
+                        os.write(fd, src_data)
+                    finally:
+                        os.close(fd)
+                    r = _subprocess_runner.run(
+                        ["scp", "-q", tmp, f"{ssh_target}:{target_path}"],
+                        capture_output=True,
+                        timeout=TIMEOUT_FILE_TRANSFER,
+                    )
+                    os.unlink(tmp)
+                    if r.returncode != 0:
+                        results.append(
+                            {
+                                "machine": machine_name,
+                                "file": suffix.lstrip("."),
+                                "status": "error",
+                                "reason": (r.stderr or "")[:200],
+                            }
+                        )
+                        continue
+                else:
+                    Path(target_path).parent.mkdir(parents=True, exist_ok=True)
+                    Path(target_path).write_bytes(src_data)
+                results.append(
+                    {
+                        "machine": machine_name,
+                        "file": suffix.lstrip("."),
+                        "status": "deployed",
+                        "old_hash": remote_hash,
+                        "new_hash": src_hash,
+                    }
+                )
+                _log(
+                    _LOG_INFO,
+                    "deploy-configs",
+                    f"{machine_name}/{suffix.lstrip('.')}: deployed ({remote_hash} → {src_hash})",
+                )
+            except (OSError, subprocess.SubprocessError) as e:
+                results.append(
+                    {"machine": machine_name, "file": suffix.lstrip("."), "status": "error", "reason": str(e)[:200]}
+                )
+    return results
+
+
 def _machine_for_worker_host(host: str | None, machines: dict[str, Machine]) -> Machine:
     if host is None:
         for machine in machines.values():
@@ -6749,7 +6890,8 @@ def handle_pilot_endpoint(handler: Handler, body: bytes) -> None:
     if not names:
         handler._send_error_json(400, "Missing 'workers' — name or list of names")
         return
-    ttl = int(data.get("ttl", 1800))
+    raw_ttl = data.get("ttl")
+    ttl = int(str(raw_ttl)) if raw_ttl is not None else 1800
     ttl = max(300, min(ttl, 7200))
 
     prefix = os.environ.get("TMUX_PREFIX", "claude-prod-")
@@ -10296,7 +10438,7 @@ class CommandRouter:
             text = str(entry.get("text", ""))
             sender = str(entry.get("sender", "?"))
             ts = entry.get("ts")
-            ts_str = time.strftime("%b %d %H:%M", time.gmtime(int(ts))) if ts else "?"
+            ts_str = time.strftime("%b %d %H:%M", time.gmtime(int(str(ts)))) if ts else "?"
             level = min(depth - i, 3)
             prefix = ">" * level + " "
             header = f"{prefix}{sender}, {ts_str}:"
@@ -10839,7 +10981,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             if "message" in update:
                 if _message_wal is not None:
-                    _message_wal.write(update)
+                    _message_wal.write(dict(update))
 
                 def _safe_handle(upd: TelegramUpdate) -> None:
                     uid = upd.get("update_id", 0)
@@ -11006,6 +11148,19 @@ class Handler(BaseHTTPRequestHandler):
         except (MachineConfigError, KeyError) as e:
             _log(_LOG_ERROR, "bridge", f"Machines endpoint error: {e}")
             self._send_json(500, {"error": str(e)})
+
+    def handle_deploy_configs(self, body: bytes) -> None:
+        try:
+            params = json.loads(body) if body else {}
+        except json.JSONDecodeError:
+            params = {}
+        machine_filter = params.get("machine") or None
+        file_filter = params.get("file") or None
+        results = _deploy_configs(machine_filter=machine_filter, file_filter=file_filter)
+        deployed = sum(1 for r in results if r["status"] == "deployed")
+        skipped = sum(1 for r in results if r["status"] == "skipped")
+        errors = sum(1 for r in results if r["status"] == "error")
+        self._send_json(200, {"results": results, "deployed": deployed, "skipped": skipped, "errors": errors})
 
     def handle_health_tunnel_endpoint(self) -> None:
         if tunnel_manager is not None:
@@ -11315,6 +11470,7 @@ def _setup_endpoint_routes() -> None:
     r.add(P, "/channels", lambda h, b, _m: h.handle_channel_create(b))
     r.add(P, "/alerts", lambda h, b, _m: h.handle_health_alert(b))
     r.add(P, "/connectors/restarts", lambda h, b, _m: h.handle_connectors_restart(b))
+    r.add(P, "/deploy-configs", lambda h, b, _m: h.handle_deploy_configs(b))
     r.add(P, "/teleport", lambda h, b, _m: handle_teleport_endpoint(h, b))
     r.add(P, "/pilot", lambda h, b, _m: handle_pilot_endpoint(h, b))
     r.add_pattern(P, r"^/guests/send", lambda h, b, m: h.handle_guest_send(b))
@@ -12060,6 +12216,21 @@ ENDPOINT_REGISTRY: dict[str, dict[str, object]] = {
             {"name": "tools", "type": "array", "description": "Available tools list"},
         ],
         "response": {"ok": "bool", "settings": "object"},
+        "auth": "none",
+        "mutates": True,
+    },
+    "POST /deploy-configs": {
+        "description": "Deploy generated configs (CLAUDE.md, settings.json, config.toml) to worker machines",
+        "tier": "admin",
+        "body": [
+            {"name": "machine", "type": "string", "description": "Deploy to one machine only (catalog name)"},
+            {
+                "name": "file",
+                "type": "string",
+                "description": "Deploy one config type (md, settings.json, config.toml)",
+            },
+        ],
+        "response": {"results": "array", "deployed": "int", "skipped": "int", "errors": "int"},
         "auth": "none",
         "mutates": True,
     },

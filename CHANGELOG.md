@@ -1,5 +1,12 @@
 ## Changelog
 
+### v0.53.5 - Deploy-configs API + test/mypy fixes
+
+- **POST /deploy-configs**: New admin endpoint deploys generated configs (CLAUDE.md, settings.json, config.toml) from `~/team/ref/machines/generated/` to worker machines via SSH/scp with hash comparison. Supports `machine` and `file` filters.
+- **Gmail reply chain fix**: `_chronological_thread` now only activates for multi-level reply chains (2+ "On ... wrote:" matches). Single-reply emails correctly strip the reply chain.
+- **Test fixes**: Updated `_tmux_pane_pids` mock to match new 3-field format (session, pid, dead flag). Fixed `format_reply_context` test expectations to match actual output format.
+- **Mypy fixes**: Resolved 4 type errors — `host` narrowing in Windows PID check, `ttl` parsing, timestamp conversion, WAL write typing.
+
 ### v0.53.4 - Fix remote restart failure when worker CWD is unset
 
 **Root cause:** Remote workers without a CWD in workers.json (nex, ivy, sui) failed to restart because `_ensure_workspace_trusted_remote()` returned early when `cwd=None`. Claude launched in `~` (home dir) without workspace trust, hit the trust prompt with "No, exit" as default, and the bridge's Enter keystrokes confirmed the exit.

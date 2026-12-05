@@ -1548,7 +1548,7 @@ def test_remote_dispatch_tmux_pane_pids():
         calls.append({'cmd': cmd, 'host': host})
         r = MagicMock()
         r.returncode = 0
-        r.stdout = 'claude-prod-ren 12345\nclaude-prod-lee 67890'
+        r.stdout = 'claude-prod-ren 12345 0\nclaude-prod-lee 67890 0'
         return r
 
     with patch('bridge._remote_run', side_effect=mock_remote):

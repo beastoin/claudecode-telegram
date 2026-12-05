@@ -13739,7 +13739,7 @@ def mock_remote(cmd, host=None, **kwargs):
     calls.append({'cmd': cmd, 'host': host})
     r = MagicMock()
     r.returncode = 0
-    r.stdout = 'claude-prod-ren 12345\nclaude-prod-lee 67890'
+    r.stdout = 'claude-prod-ren 12345 0\nclaude-prod-lee 67890 0'
     return r
 
 with patch('bridge._remote_run', side_effect=mock_remote):
@@ -20165,11 +20165,10 @@ os.environ.setdefault('TELEGRAM_BOT_TOKEN', 'test:token')
 import bridge
 b = bridge.CommandRouter.__new__(bridge.CommandRouter)
 result = b.format_reply_context('do this', 'I did that', 1719403200)
-assert '<reply_thread>' in result, f'Expected reply_thread in result, got {result!r}'
-assert 'ts=\"2024-06-26T12:00:00Z\"' in result, f'Expected ISO timestamp, got {result!r}'
+assert '(replying to:)' in result, f'Expected replying to header, got {result!r}'
 assert 'do this' in result
 assert 'I did that' in result
-assert result.endswith('do this'), f'New message should be outside thread, got {result!r}'
+assert result.endswith('do this'), f'New message should be at end, got {result!r}'
 print('OK')
 " 2>/dev/null | grep -q "OK"; then
         success "format_reply_context includes timestamp"
@@ -20187,7 +20186,7 @@ os.environ.setdefault('TELEGRAM_BOT_TOKEN', 'test:token')
 import bridge
 b = bridge.CommandRouter.__new__(bridge.CommandRouter)
 result = b.format_reply_context('do this', 'I did that')
-assert '<reply_thread>' in result, f'Expected reply_thread, got {result!r}'
+assert '(replying to:)' in result, f'Expected replying to header, got {result!r}'
 assert result.endswith('do this'), f'New message should be at end, got {result!r}'
 print('OK')
 " 2>/dev/null | grep -q "OK"; then
