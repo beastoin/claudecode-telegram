@@ -112,25 +112,27 @@ class TestWinToWslPath:
 
 class TestRemapPathWindows:
     def test_remap_linux_path_to_windows_target(self):
-        """When target is a Windows host, remap /home/claude → C:/Users/beastoinagents."""
+        """When target is a Windows host, remap $HOME → C:/Users/beastoinagents."""
         import bridge
 
+        local_home = os.path.expanduser("~")
         with (
-            patch("bridge._get_remote_home", return_value="C:/Users/beastoinagents"),
+            patch("claudecode._get_remote_home", return_value="C:/Users/beastoinagents"),
             patch("bridge._get_machine_for_host", return_value=_win_machine()),
         ):
-            result = bridge._remap_path("/home/claude/claudecode-telegram", "windows-triassic-6")
+            result = bridge._remap_path(f"{local_home}/claudecode-telegram", "windows-triassic-6")
         assert result == "C:/Users/beastoinagents/claudecode-telegram"
 
     def test_remap_preserves_subpath(self):
         """Subpaths after $HOME are preserved during remap."""
         import bridge
 
+        local_home = os.path.expanduser("~")
         with (
-            patch("bridge._get_remote_home", return_value="C:/Users/beastoinagents"),
+            patch("claudecode._get_remote_home", return_value="C:/Users/beastoinagents"),
             patch("bridge._get_machine_for_host", return_value=_win_machine()),
         ):
-            result = bridge._remap_path("/home/claude/team/lee/charter.md", "windows-triassic-6")
+            result = bridge._remap_path(f"{local_home}/team/lee/charter.md", "windows-triassic-6")
         assert result == "C:/Users/beastoinagents/team/lee/charter.md"
 
 
