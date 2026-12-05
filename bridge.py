@@ -6266,6 +6266,10 @@ class WorkerManager:
             try:
                 if not claudecode.tmux_exists(tmux_name, host=host, timeout=TIMEOUT_TMUX_CHECK):
                     return False
+                # Skip process detection on Windows — pgrep/pane_current_command
+                # don't work there; tmux session existence is sufficient.
+                if claudecode._is_windows_host(host):
+                    return True
                 if backend.is_interactive:
                     try:
                         return claudecode.is_claude_running(tmux_name, host=host)
