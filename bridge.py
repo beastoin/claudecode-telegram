@@ -10290,12 +10290,14 @@ class CommandRouter:
         msg: TelegramMessageDict | None = None,
     ) -> None:
         if caption:
+            targets, _ = self.parse_at_mentions(caption)
             unknown_mentions = self.unknown_at_mentions(caption)
-            if unknown_mentions:
+            if unknown_mentions and not targets:
                 self.reply(chat_id, self.format_unknown_mentions_warning(unknown_mentions))
                 return
-            targets, _ = self.parse_at_mentions(caption)
             if targets:
+                if unknown_mentions:
+                    self.reply(chat_id, self.format_unknown_mentions_warning(unknown_mentions))
                 statuses = [self._route_mention(name, media_text, chat_id, msg_id) for name in targets]
                 warning = _format_offline_warning(statuses)
                 if warning:
@@ -10708,12 +10710,14 @@ class CommandRouter:
         reply_context_ts = None
         if reply_to:
             reply_context, reply_context_ts = self.get_reply_context(reply_to)
+        targets, message = self.parse_at_mentions(text)
         unknown_mentions = self.unknown_at_mentions(text)
-        if unknown_mentions:
+        if unknown_mentions and not targets:
             self.reply(chat_id, self.format_unknown_mentions_warning(unknown_mentions))
             return
-        targets, message = self.parse_at_mentions(text)
         if targets:
+            if unknown_mentions:
+                self.reply(chat_id, self.format_unknown_mentions_warning(unknown_mentions))
             self._handle_mention_routing(
                 targets, message, text, chat_id, msg_id, reply_to, reply_context, reply_context_ts
             )
