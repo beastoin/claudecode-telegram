@@ -276,7 +276,16 @@ def _extract_msg_text(msg: TelegramMessageDict) -> str:
                 if isinstance(bt, str):
                     parts.append(bt)
                 elif isinstance(bt, list):
-                    parts.append("".join(chunk if isinstance(chunk, str) else chunk.get("text", "") for chunk in bt))
+                    parts.append(
+                        "".join(
+                            (
+                                chunk
+                                if isinstance(chunk, str)
+                                else chunk.get("text", "") if isinstance(chunk, dict) else ""
+                            )
+                            for chunk in bt
+                        )
+                    )
             text = "\n".join(parts)
     return text
 
