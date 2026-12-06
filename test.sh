@@ -9978,7 +9978,7 @@ print('OK')
 }
 
 test_workers_send_example_ssh_for_teleported() {
-    info "Testing /workers send_example uses SSH for teleported workers..."
+    info "Testing /workers send_example uses mesh for teleported workers..."
 
     if "$PYTHON" -c "
 import tempfile, json
@@ -10005,22 +10005,21 @@ bridge._registry_update_host('ren', host='beastoin-agents-f1-mac-mini')
 workers = bridge.worker_manager.get_workers()
 ren = next((w for w in workers if w['name'] == 'ren'), None)
 assert ren is not None, f'ren not in workers: {[w[\"name\"] for w in workers]}'
-assert ren['protocol'] == 'tmux', f'expected tmux protocol: {ren}'
-assert 'ssh' in ren['send_example'], f'teleported worker should have ssh in send_example: {ren[\"send_example\"]}'
-assert 'beastoin-agents-f1-mac-mini' in ren['send_example'], f'should reference mac mini host: {ren[\"send_example\"]}'
+assert ren['protocol'] == 'mesh', f'expected mesh protocol: {ren}'
+assert 'beast-mesh mesh send ren' in ren['send_example'], f'should use mesh send: {ren[\"send_example\"]}'
 
 import shutil
 shutil.rmtree(tmp)
 print('OK')
 " 2>/dev/null | grep -q "OK"; then
-        success "/workers send_example uses SSH for teleported workers"
+        success "/workers send_example uses mesh for teleported workers"
     else
-        fail "/workers send_example SSH test failed"
+        fail "/workers send_example mesh test failed"
     fi
 }
 
 test_workers_from_caller_remote_to_local_peer() {
-    info "Testing /workers?from= wraps bridge-local peer in ssh for remote caller..."
+    info "Testing /workers?from= uses mesh for remote caller to bridge-local peer..."
 
     if "$PYTHON" -c "
 import tempfile
@@ -10050,24 +10049,22 @@ bridge._registry_update_host('kai', host='beastoin-agents-f1-mac-mini')
 workers = bridge.worker_manager.get_workers(caller_from='kai')
 mon = next((w for w in workers if w['name'] == 'mon'), None)
 assert mon is not None, f'mon missing: {[w[\"name\"] for w in workers]}'
-assert mon['protocol'] == 'tmux', f'expected tmux protocol: {mon}'
-assert 'ssh vps' in mon['send_example'], \
-    f'expected ssh vps wrap for remote caller to bridge-local peer, got: {mon[\"send_example\"]}'
-assert 'paste-buffer -p -r' in mon['send_example'], \
-    f'ssh wrap should still use paste-buffer -p -r: {mon[\"send_example\"]}'
+assert mon['protocol'] == 'mesh', f'expected mesh protocol: {mon}'
+assert 'beast-mesh mesh send mon' in mon['send_example'], \
+    f'expected mesh send for remote caller: {mon[\"send_example\"]}'
 
 import shutil
 shutil.rmtree(tmp)
 print('OK')
 " 2>/dev/null | grep -q "OK"; then
-        success "/workers?from= wraps bridge-local peer in ssh for remote caller"
+        success "/workers?from= uses mesh for remote caller to bridge-local peer"
     else
-        fail "/workers?from= remote-to-local ssh wrap test failed"
+        fail "/workers?from= remote-to-local mesh test failed"
     fi
 }
 
 test_workers_from_caller_same_remote_machine_bare() {
-    info "Testing /workers?from= uses bare tmux when caller and peer share remote machine..."
+    info "Testing /workers?from= uses mesh when caller and peer share remote machine..."
 
     if "$PYTHON" -c "
 import tempfile
@@ -10097,23 +10094,22 @@ bridge._registry_update_host('luck', host='beastoin-agents-f1-mac-mini')
 workers = bridge.worker_manager.get_workers(caller_from='kai')
 luck = next((w for w in workers if w['name'] == 'luck'), None)
 assert luck is not None, f'luck missing: {[w[\"name\"] for w in workers]}'
-assert 'ssh' not in luck['send_example'], \
-    f'same-machine peers should not have ssh wrap, got: {luck[\"send_example\"]}'
-assert 'paste-buffer -p -r' in luck['send_example'], \
-    f'bare tmux should use paste-buffer: {luck[\"send_example\"]}'
+assert luck['protocol'] == 'mesh', f'expected mesh protocol: {luck}'
+assert 'beast-mesh mesh send luck' in luck['send_example'], \
+    f'expected mesh send for same-machine peer: {luck[\"send_example\"]}'
 
 import shutil
 shutil.rmtree(tmp)
 print('OK')
 " 2>/dev/null | grep -q "OK"; then
-        success "/workers?from= uses bare tmux for same-machine peers"
+        success "/workers?from= uses mesh for same-machine peers"
     else
-        fail "/workers?from= same-machine bare tmux test failed"
+        fail "/workers?from= same-machine mesh test failed"
     fi
 }
 
 test_workers_from_caller_local_to_remote_peer() {
-    info "Testing /workers?from= still ssh-wraps remote peer for bridge-local caller..."
+    info "Testing /workers?from= uses mesh for remote peer from bridge-local caller..."
 
     if "$PYTHON" -c "
 import tempfile
@@ -10142,14 +10138,15 @@ bridge._registry_update_host('kai', host='beastoin-agents-f1-mac-mini')
 workers = bridge.worker_manager.get_workers(caller_from='mon')
 kai = next((w for w in workers if w['name'] == 'kai'), None)
 assert kai is not None
-assert 'ssh beastoin-agents-f1-mac-mini' in kai['send_example'], \
-    f'expected ssh to mac-mini for bridge-local caller to remote peer: {kai[\"send_example\"]}'
+assert kai['protocol'] == 'mesh', f'expected mesh protocol: {kai}'
+assert 'beast-mesh mesh send kai' in kai['send_example'], \
+    f'expected mesh send for local-to-remote peer: {kai[\"send_example\"]}'
 
 import shutil
 shutil.rmtree(tmp)
 print('OK')
 " 2>/dev/null | grep -q "OK"; then
-        success "/workers?from= ssh-wraps remote peer for bridge-local caller"
+        success "/workers?from= uses mesh for remote peer"
     else
         fail "/workers?from= local-to-remote test failed"
     fi
@@ -10186,10 +10183,12 @@ workers = bridge.worker_manager.get_workers()
 mon = next((w for w in workers if w['name'] == 'mon'), None)
 kai = next((w for w in workers if w['name'] == 'kai'), None)
 assert mon is not None and kai is not None
-assert 'ssh' not in mon['send_example'], \
-    f'no-caller mon should be bare tmux (bridge POV): {mon[\"send_example\"]}'
-assert 'ssh beastoin-agents-f1-mac-mini' in kai['send_example'], \
-    f'no-caller kai should be ssh-wrapped (bridge POV): {kai[\"send_example\"]}'
+assert mon['protocol'] == 'mesh', f'expected mesh protocol for mon: {mon}'
+assert 'beast-mesh mesh send mon' in mon['send_example'], \
+    f'no-caller mon should use mesh: {mon[\"send_example\"]}'
+assert kai['protocol'] == 'mesh', f'expected mesh protocol for kai: {kai}'
+assert 'beast-mesh mesh send kai' in kai['send_example'], \
+    f'no-caller kai should use mesh: {kai[\"send_example\"]}'
 
 import shutil
 shutil.rmtree(tmp)
@@ -10281,7 +10280,8 @@ assert 'ssh ' not in manager['send_example'], f'callback send should not be ssh 
 workers = bridge.worker_manager.get_workers(caller_from='manager')
 mon = next((w for w in workers if w['name'] == 'mon'), None)
 assert mon is not None, f'mon missing: {[w[\"name\"] for w in workers]}'
-assert 'ssh vps' in mon['send_example'], f'manager-to-bridge-local peer should ssh to vps: {mon[\"send_example\"]}'
+assert mon['protocol'] == 'mesh', f'expected mesh protocol for mon: {mon}'
+assert 'beast-mesh mesh send mon' in mon['send_example'], f'manager-to-bridge-local peer should use mesh: {mon[\"send_example\"]}'
 
 import shutil
 shutil.rmtree(tmp)
