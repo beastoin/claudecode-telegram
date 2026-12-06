@@ -507,6 +507,34 @@ def _find_mesh_binary() -> str | None:
     return None
 
 
+def _mesh_lifecycle(worker_name: str, event: str) -> bool:
+    binary = _find_mesh_binary()
+    if not binary:
+        return False
+    env = dict(os.environ)
+    if BRIDGE_MESH_SECRET:
+        env["MESH_SECRET"] = BRIDGE_MESH_SECRET
+    try:
+        r = _subprocess_runner.run(
+            [binary, "mesh", event, worker_name],
+            capture_output=True,
+            timeout=5,
+            env=env,
+        )
+        return r.returncode == 0
+    except (subprocess.SubprocessError, OSError) as exc:
+        _log(_LOG_WARN, "mesh", f"{event} {worker_name} failed: {exc}")
+        return False
+
+
+def mesh_worker_up(worker_name: str) -> bool:
+    return _mesh_lifecycle(worker_name, "worker-up")
+
+
+def mesh_worker_down(worker_name: str) -> bool:
+    return _mesh_lifecycle(worker_name, "worker-down")
+
+
 def mesh_send(worker_name: str, text: str, sender: str = "bridge") -> bool:
     binary = _find_mesh_binary()
     if not binary:

@@ -9211,6 +9211,7 @@ def _registry_update_host(name: str, host: str | None) -> None:
         worker.pop("home_cwd", None)
         data.setdefault("workers", {})[name] = worker
         _save_registry(data)
+    claudecode.mesh_worker_up(name)
 
 
 def mark_hook_event(session_name: str) -> None:
@@ -9288,6 +9289,7 @@ def _registry_add(name: str, backend: str, chat_id: ChatId | None = None, host: 
             entry["host"] = host
         data["workers"][name] = cast(RegistryWorkerDict, entry)
         _save_registry(data)
+    claudecode.mesh_worker_up(name)
 
 
 def _registry_add_callback(
@@ -9321,6 +9323,7 @@ def _registry_remove(name: str) -> None:
             return
         data["workers"].pop(name, None)
         _save_registry(data)
+    claudecode.mesh_worker_down(name)
 
 
 def _set_worker_cwd(name: str, cwd: str) -> None:
