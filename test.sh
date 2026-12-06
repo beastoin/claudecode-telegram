@@ -4805,7 +4805,7 @@ print('OK')
 }
 
 test_send_example_uses_paste_buffer() {
-    info "Testing /workers send_example uses paste-buffer for tmux workers..."
+    info "Testing /workers send_example uses mesh for workers..."
 
     if "$PYTHON" -c "
 import sys; sys.path.insert(0, '.')
@@ -4824,23 +4824,19 @@ try:
     workers = bridge.get_workers()
     bob = next((w for w in workers if w['name'] == 'bob'), None)
     assert bob is not None, f'bob not found in workers: {[w[\"name\"] for w in workers]}'
-    assert bob['protocol'] == 'tmux', f'expected tmux protocol, got {bob[\"protocol\"]}'
+    assert bob['protocol'] == 'mesh', f'expected mesh protocol, got {bob[\"protocol\"]}'
 
     ex = bob['send_example']
-    # Must use paste-buffer -p -r for reliable delivery
-    assert 'paste-buffer -p' in ex, f'send_example missing paste-buffer -p: {ex}'
-    # Must use 1s delay — TUI needs time to render
-    assert 'sleep 1' in ex, f'send_example should use sleep 1, got: {ex}'
-    # Must include Enter after delay
-    assert 'send-keys' in ex, f'send_example missing send-keys Enter: {ex}'
+    # Must use beast-mesh mesh send for all workers
+    assert 'beast-mesh mesh send bob' in ex, f'send_example missing mesh send: {ex}'
 
     print('OK')
 finally:
     bridge.worker_manager.get_registered_sessions = orig
 " 2>/dev/null | grep -q "OK"; then
-        success "send_example uses paste-buffer for tmux workers"
+        success "send_example uses mesh for workers"
     else
-        fail "send_example paste-buffer test failed"
+        fail "send_example mesh test failed"
     fi
 }
 
@@ -16488,7 +16484,7 @@ for worker in data['workers']:
     assert 'protocol' in worker, 'worker should have protocol'
     assert 'address' in worker, 'worker should have address'
     assert 'send_example' in worker, 'worker should have send_example'
-    assert worker['protocol'] in ('tmux', 'pipe'), f\"protocol should be tmux or pipe, got {worker['protocol']}\"
+    assert worker['protocol'] in ('mesh', 'pipe'), f\"protocol should be mesh or pipe, got {worker['protocol']}\"
 
 print('OK')
 " 2>/dev/null | grep -q "OK"; then
@@ -16522,9 +16518,8 @@ for worker in data['workers']:
         break
 
 assert found, f'discoverworker1 should be in workers list, got: {[w[\"name\"] for w in data[\"workers\"]]}'
-assert found['protocol'] == 'tmux', f'tmux worker should have tmux protocol, got {found[\"protocol\"]}'
-assert '${TEST_TMUX_PREFIX}discoverworker1' in found['address'], f'address should be tmux session name'
-assert 'paste-buffer -r' in found['send_example'], f'send_example should use paste-buffer -r (no bracketed paste), got: {found[\"send_example\"]}'
+assert found['protocol'] == 'mesh', f'worker should have mesh protocol, got {found[\"protocol\"]}'
+assert 'beast-mesh mesh send discoverworker1' in found['send_example'], f'send_example should use mesh send, got: {found[\"send_example\"]}'
 
 print('OK')
 " 2>/dev/null | grep -q "OK"; then
