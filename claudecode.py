@@ -344,7 +344,16 @@ remote_cache = RemoteCache()
 
 
 def _get_host_os_family(host: str | None) -> str:
-    _ = host
+    if host is None:
+        return _detect_os_family()
+    try:
+        import bridge  # noqa: PLC0415
+
+        machine = bridge._get_machine_for_host(host)
+        if machine:
+            return machine.os_family or "linux"
+    except (ImportError, AttributeError):
+        pass
     return "linux"
 
 
@@ -433,7 +442,7 @@ def _detect_os_family() -> str:
 
 
 def _project_slug(cwd: str) -> str:
-    return cwd.replace("/", "-")
+    return cwd.replace("/", "-").replace(":", "-")
 
 
 GIT_SERVER_DIR = os.path.expanduser("~/git-server")
@@ -1255,12 +1264,25 @@ def _scan_latest_session_id(cwd: str, host: str | None = None) -> str:
     slug = _project_slug(cwd)
     if host:
         try:
-            cmd = [
-                "bash",
-                "-c",
-                f'ls -1t "$HOME/.claude/projects/{slug}"/*.jsonl 2>/dev/null | head -1',
-            ]
-            r = _remote_run(cmd, host=host, timeout=TIMEOUT_REMOTE_CMD)
+            if _is_windows_host(host):
+                ps_script = (
+                    f"Get-ChildItem ~\\.claude\\projects\\{slug}\\*.jsonl -ErrorAction SilentlyContinue"
+                    " | Sort-Object LastWriteTime -Descending | Select-Object -First 1"
+                    " -ExpandProperty Name"
+                )
+                r = _subprocess_runner.run(
+                    ["ssh", "-o", "ConnectTimeout=8", host, f'powershell -NoProfile -Command "{ps_script}"'],
+                    capture_output=True,
+                    text=True,
+                    timeout=TIMEOUT_REMOTE_CMD,
+                )
+            else:
+                cmd = [
+                    "bash",
+                    "-c",
+                    f'ls -1t "$HOME/.claude/projects/{slug}"/*.jsonl 2>/dev/null | head -1',
+                ]
+                r = _remote_run(cmd, host=host, timeout=TIMEOUT_REMOTE_CMD)
             if r.returncode != 0:
                 return ""
             path = (r.stdout or "").strip()
