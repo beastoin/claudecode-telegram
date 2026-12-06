@@ -1,10 +1,8 @@
 """Tests for mesh gRPC integration in bridge dispatch and /workers endpoint."""
 
 import json
-import os
-import subprocess
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -26,7 +24,6 @@ def _bridge_env(monkeypatch, tmp_path):
         "SESSIONS_DIR": bridge.SESSIONS_DIR,
         "WORKER_REGISTRY_FILE": bridge.WORKER_REGISTRY_FILE,
         "NODE_DIR": bridge.NODE_DIR,
-        "BRIDGE_MESH_ENABLED": bridge.BRIDGE_MESH_ENABLED,
     }
     bridge.SESSIONS_DIR = sessions
     bridge.WORKER_REGISTRY_FILE = sessions / "workers.json"
@@ -41,7 +38,6 @@ def test_mesh_send_calls_binary(monkeypatch, tmp_path):
     """mesh_send() calls the beast binary with correct args."""
     import claudecode
 
-    monkeypatch.setattr(claudecode, "BRIDGE_MESH_ENABLED", True)
     monkeypatch.setattr(claudecode, "BRIDGE_MESH_SECRET", "testsecret")
 
     fake_binary = tmp_path / "beast-test"
@@ -90,8 +86,8 @@ def test_mesh_send_returns_false_on_failure(monkeypatch, tmp_path):
     assert ok is False
 
 
-def test_mesh_send_queued_triggers_fallback(monkeypatch, tmp_path):
-    """QUEUED result returns False so the bridge falls back to SSH delivery."""
+def test_mesh_send_queued_returns_false(monkeypatch, tmp_path):
+    """QUEUED result returns False — mesh daemon accepted but couldn't deliver."""
     import claudecode
 
     fake_binary = tmp_path / "beast-test"
@@ -111,96 +107,41 @@ def test_mesh_send_queued_triggers_fallback(monkeypatch, tmp_path):
     assert ok is False
 
 
-def test_claude_backend_uses_mesh_for_remote(monkeypatch):
-    """ClaudeBackend.send() tries mesh first for remote workers."""
-    import bridge
+def test_claude_backend_send_uses_mesh(monkeypatch):
+    """ClaudeBackend.send() delivers via mesh — no SSH fallback."""
     import claudecode
 
-    monkeypatch.setattr(claudecode, "BRIDGE_MESH_ENABLED", True)
+    mesh_called = {"count": 0, "args": {}}
 
-    mesh_called = {"count": 0}
     def mock_mesh_send(worker, text, sender="bridge"):
         mesh_called["count"] += 1
+        mesh_called["args"] = {"worker": worker, "text": text, "sender": sender}
         return True
 
     monkeypatch.setattr(claudecode, "mesh_send", mock_mesh_send)
-    monkeypatch.setattr(bridge, "get_worker_host", lambda n: "beastoin-agents-f1-mac-mini")
 
     backend = claudecode.ClaudeBackend()
-    ok = backend.send("ace", "claude-prod-ace", "hello", "http://localhost:8271", Path("/tmp"))
+    ok = backend.send("ace", "claude-prod-ace", "manager: hello", "http://localhost:8271", Path("/tmp"))
     assert ok is True
     assert mesh_called["count"] == 1
+    assert mesh_called["args"]["worker"] == "ace"
+    assert mesh_called["args"]["sender"] == "manager"
 
 
-def test_claude_backend_falls_back_on_mesh_failure(monkeypatch):
-    """ClaudeBackend.send() falls back to SSH when mesh fails."""
-    import bridge
+def test_claude_backend_send_returns_false_on_mesh_failure(monkeypatch):
+    """ClaudeBackend.send() returns False when mesh fails — no SSH fallback."""
     import claudecode
 
-    monkeypatch.setattr(claudecode, "BRIDGE_MESH_ENABLED", True)
     monkeypatch.setattr(claudecode, "mesh_send", lambda w, t, sender="bridge": False)
-    monkeypatch.setattr(bridge, "get_worker_host", lambda n: "beastoin-agents-f1-mac-mini")
-    monkeypatch.setattr(claudecode, "tmux_exists", lambda n, host=None, timeout=3: True)
-
-    send_called = {"count": 0}
-    def mock_tmux_send(name, text, host=None, literal=False):
-        send_called["count"] += 1
-        return True
-
-    monkeypatch.setattr(claudecode, "tmux_send_message", mock_tmux_send)
-
-    # Mock capture-pane for literal check
-    mock_result = MagicMock()
-    mock_result.returncode = 1
-    mock_result.stdout = ""
-    monkeypatch.setattr(claudecode, "_remote_run", lambda *a, **kw: mock_result)
 
     backend = claudecode.ClaudeBackend()
     ok = backend.send("ace", "claude-prod-ace", "hello", "http://localhost:8271", Path("/tmp"))
-    assert ok is True
-    assert send_called["count"] == 1
-
-
-def test_claude_backend_skips_mesh_for_local(monkeypatch):
-    """ClaudeBackend.send() does NOT use mesh for local workers (no host)."""
-    import bridge
-    import claudecode
-
-    monkeypatch.setattr(claudecode, "BRIDGE_MESH_ENABLED", True)
-
-    mesh_called = {"count": 0}
-    def mock_mesh_send(worker, text, sender="bridge"):
-        mesh_called["count"] += 1
-        return True
-
-    monkeypatch.setattr(claudecode, "mesh_send", mock_mesh_send)
-    monkeypatch.setattr(bridge, "get_worker_host", lambda n: None)
-    monkeypatch.setattr(claudecode, "tmux_exists", lambda n, host=None, timeout=3: True)
-
-    send_called = {"count": 0}
-    def mock_tmux_send(name, text, host=None, literal=False):
-        send_called["count"] += 1
-        return True
-
-    monkeypatch.setattr(claudecode, "tmux_send_message", mock_tmux_send)
-
-    mock_result = MagicMock()
-    mock_result.returncode = 1
-    mock_result.stdout = ""
-    monkeypatch.setattr(claudecode, "_remote_run", lambda *a, **kw: mock_result)
-
-    backend = claudecode.ClaudeBackend()
-    ok = backend.send("lee", "claude-prod-lee", "hello", "http://localhost:8271", Path("/tmp"))
-    assert ok is True
-    assert mesh_called["count"] == 0
-    assert send_called["count"] == 1
+    assert ok is False
 
 
 def test_workers_endpoint_returns_mesh_protocol(monkeypatch):
-    """get_workers() returns mesh send_example when BRIDGE_MESH_ENABLED=1."""
+    """get_workers() always returns mesh send_example."""
     import bridge
-
-    monkeypatch.setattr(bridge, "BRIDGE_MESH_ENABLED", True)
 
     wm = bridge.WorkerManager(Path("/tmp/sessions"), "claude-prod-")
     registry = {
@@ -217,4 +158,4 @@ def test_workers_endpoint_returns_mesh_protocol(monkeypatch):
     w = workers[0]
     assert w["protocol"] == "mesh"
     assert "beast-mesh mesh send riku" in w["send_example"]
-    assert "--from YOUR_NAME" in w["send_example"]
+    assert "YOUR_NAME: your message here" in w["send_example"]

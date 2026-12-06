@@ -39,7 +39,6 @@ from shared import (
     BOT_TOKEN,
     BRIDGE_BIND,
     BRIDGE_MESH_BINARY,
-    BRIDGE_MESH_ENABLED,
     BRIDGE_MESH_SECRET,
     BRIDGE_PUBLIC_URL,
     BRIDGE_SSH_TARGET,
@@ -662,33 +661,12 @@ class ClaudeBackend:
         return build_claude_start_cmd(resume_id)
 
     def send(self, worker_name: str, tmux_name: str, text: str, bridge_url: str, sessions_dir: Path) -> bool:
-        import bridge  # noqa: PLC0415  # circular: bridge imports claudecode
-
-        host = bridge.get_worker_host(worker_name)
-        if host and BRIDGE_MESH_ENABLED:
-            ok = mesh_send(worker_name, text, sender="manager")
-            if ok:
-                _log(_LOG_INFO, "mesh", f"delivered to {worker_name} via mesh")
-                return True
-            _log(_LOG_WARN, "mesh", f"mesh send to {worker_name} failed, falling back to SSH")
-        try:
-            if not tmux_exists(tmux_name, host=host, timeout=TIMEOUT_TMUX_CHECK):
-                return False
-        except (subprocess.SubprocessError, OSError):
-            if not host:
-                return False
-        literal = False
-        try:
-            r = _remote_run(
-                ["tmux", "capture-pane", "-t", tmux_name, "-p"],
-                host=host,
-                timeout=TIMEOUT_TMUX_SEND,
-            )
-            if r.returncode == 0 and "Paste code here" in r.stdout:
-                literal = True
-        except (subprocess.SubprocessError, OSError) as exc:
-            _log(_LOG_DEBUG, "probe:send", f"{type(exc).__name__}: {exc}")
-        return tmux_send_message(tmux_name, text, host=host, literal=literal)
+        ok = mesh_send(worker_name, text, sender="manager")
+        if ok:
+            _log(_LOG_INFO, "mesh", f"delivered to {worker_name} via mesh")
+        else:
+            _log(_LOG_ERROR, "mesh", f"mesh delivery to {worker_name} failed")
+        return ok
 
     def is_online(self, tmux_name: str) -> bool:
         if not tmux_exists(tmux_name):

@@ -5317,15 +5317,6 @@ def _machine_for_worker_host(host: str | None, machines: dict[str, Machine]) -> 
     )
 
 
-def _get_worker_os_family(name: str) -> str:
-    host = get_worker_host(name)
-    if host is None:
-        return claudecode._detect_os_family()
-    machines = get_machine_catalog()
-    machine = _machine_for_worker_host(host, machines)
-    return machine.os_family or "linux"
-
-
 def _get_machine_for_host(host: str | None) -> Machine | None:
     machines = get_machine_catalog()
     return _machine_for_worker_host(host, machines)
@@ -6411,65 +6402,24 @@ class WorkerManager:
                 else:
                     workers.append(self._pipe_worker_entry(name, peer_host, caller_host))
             else:
-                tmux_name = info.get("tmux")
-                if BRIDGE_MESH_ENABLED:
-                    send_example = (
-                        f"source ~/.config/claudecode-telegram/mesh.env && "
-                        f'MESH_SECRET="$MESH_SECRET" beast-mesh mesh send {name} '
-                        f"'YOUR_NAME: your message here' --from YOUR_NAME"
+                send_example = (
+                    f"source ~/.config/claudecode-telegram/mesh.env && "
+                    f'MESH_SECRET="$MESH_SECRET" beast-mesh mesh send {name} '
+                    f"'YOUR_NAME: your message here'"
+                )
+                workers.append(
+                    cast(
+                        "WorkerEndpointInfo",
+                        {
+                            "name": name,
+                            "machine": peer_host or BRIDGE_SSH_TARGET,
+                            "protocol": "mesh",
+                            "address": name,
+                            "send_example": send_example,
+                            "note": "Mesh delivery — runs locally, routes automatically. Always prefix your name.",
+                        },
                     )
-                    workers.append(
-                        cast(
-                            "WorkerEndpointInfo",
-                            {
-                                "name": name,
-                                "machine": peer_host or BRIDGE_SSH_TARGET,
-                                "protocol": "mesh",
-                                "address": name,
-                                "send_example": send_example,
-                                "note": "Mesh delivery — runs locally, routes automatically. Always prefix your name.",
-                            },
-                        )
-                    )
-                else:
-                    peer_os = _get_worker_os_family(name) if peer_host else claudecode._detect_os_family()
-                    if peer_os == "windows":
-                        tmux_cmd = (
-                            f"'YOUR_NAME: your message here' | tmux load-buffer - ; "
-                            f"tmux paste-buffer -p -r -t {tmux_name} ; "
-                            f"Start-Sleep 1 ; tmux send-keys -t {tmux_name} Enter"
-                        )
-                    else:
-                        tmux_cmd = (
-                            f"echo 'YOUR_NAME: your message here' | "
-                            f"tmux load-buffer - && "
-                            f"tmux paste-buffer -p -r -t {tmux_name} && "
-                            f"sleep 1 && tmux send-keys -t {tmux_name} Enter"
-                        )
-                    send_example = self._wrap_for_caller(tmux_cmd, peer_host, caller_host, peer_os=peer_os)
-                    if peer_host and caller_host == peer_host:
-                        note = (
-                            f"On {peer_host} (same machine as caller). Uses paste-buffer -p. Always prefix your name."
-                        )
-                    elif peer_host:
-                        note = f"On {peer_host}. Uses SSH + paste-buffer -p (bracketed paste). Always prefix your name."
-                    elif caller_host:
-                        note = f"On bridge host (cross-machine from caller). Uses SSH + paste-buffer -p. Always prefix your name."
-                    else:
-                        note = "Uses paste-buffer -p (bracketed paste) for reliable delivery. Sleep 1s before Enter — TUI needs time to render. Always prefix your name."
-                    workers.append(
-                        cast(
-                            "WorkerEndpointInfo",
-                            {
-                                "name": name,
-                                "machine": peer_host or BRIDGE_SSH_TARGET,
-                                "protocol": "tmux",
-                                "address": f"{peer_host}:{tmux_name}" if peer_host else tmux_name,
-                                "send_example": send_example,
-                                "note": note,
-                            },
-                        )
-                    )
+                )
         return workers
 
     def _wrap_for_caller(self, cmd: str, peer_host: str | None, caller_host: str | None, peer_os: str = "") -> str:
