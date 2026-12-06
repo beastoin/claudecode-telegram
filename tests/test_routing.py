@@ -576,3 +576,34 @@ class TestHandleCommandDispatch:
         with patch("claudecode._subprocess_runner.run", return_value=fake):
             result = router.handle_command("/team@mybot", 12345, 1)
         assert result is True
+
+
+# ── Reply-to routing with empty Telegram text ────────────
+
+
+def test_worker_from_reply_falls_back_to_msg_history():
+    """When Telegram reply_to_message has empty text, look up sender in _msg_history."""
+    import bridge
+
+    bridge._msg_history.clear()
+    bridge._msg_history_order.clear()
+    bridge._record_message(999, "max:\nhello world", "max", 1733400000)
+    bridge.worker_manager.get_registered_sessions = lambda: {"max": "claude-prod-max"}
+    router, _sent = _make_router()
+    msg = {"reply_to_message": {"message_id": 999, "text": ""}}
+    result = router._worker_from_reply(msg)
+    assert result == "max"
+    bridge._msg_history.clear()
+    bridge._msg_history_order.clear()
+
+
+def test_worker_from_reply_empty_text_no_history():
+    """Empty reply text with no history entry returns None."""
+    import bridge
+
+    bridge._msg_history.clear()
+    bridge._msg_history_order.clear()
+    router, _sent = _make_router()
+    msg = {"reply_to_message": {"message_id": 888, "text": ""}}
+    result = router._worker_from_reply(msg)
+    assert result is None

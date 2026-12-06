@@ -10250,6 +10250,18 @@ class CommandRouter:
             return None
         reply_text = _extract_msg_text(reply_to)
         if not reply_text:
+            reply_msg_id = reply_to.get("message_id")
+            if reply_msg_id:
+                with _msg_history_lock:
+                    entry = _msg_history.get(reply_msg_id)
+                if entry:
+                    reply_text = str(entry.get("text", ""))
+                    sender = str(entry.get("sender", ""))
+                    if sender and sender != "manager":
+                        registered = self.workers.get_registered_sessions()
+                        if sender in registered:
+                            return sender
+        if not reply_text:
             return None
         first_line = reply_text.split("\n", 1)[0]
         if first_line.endswith((":", ":**")) or ": " in first_line:
