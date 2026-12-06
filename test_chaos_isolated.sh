@@ -21,7 +21,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TARGET_HOST="${TARGET_HOST:-triassic-4}"
+TARGET_HOST="${TARGET_HOST:-dedicated-ubuntu-triassic-4}"
 TARGET_USER="${TARGET_USER:-bridge-test}"
 TEST_FILTER="${TEST_FILTER:-test_chaos}"
 
