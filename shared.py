@@ -680,7 +680,7 @@ class RelayChannelDict(TypedDict):
 
 # --- Core ---
 
-VERSION = "0.53.5"
+VERSION = "0.53.6"
 
 
 def _str_field(d: Mapping[str, object], key: str, default: str = "") -> str:
@@ -1035,6 +1035,9 @@ if BRIDGE_PUBLIC_URL and not os.environ.get("BRIDGE_BIND"):
     if _pub_host and _pub_host not in ("localhost",):
         BRIDGE_URL = f"http://{_pub_host}:{PORT}"
 BRIDGE_SSH_TARGET = os.environ.get("BRIDGE_SSH_TARGET", "vps")
+BRIDGE_MESH_ENABLED = os.environ.get("BRIDGE_MESH_ENABLED", "") == "1"
+BRIDGE_MESH_SECRET = os.environ.get("MESH_SECRET", "")
+BRIDGE_MESH_BINARY = os.environ.get("BRIDGE_MESH_BINARY", "")
 WEBHOOK_SECRET = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "")
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 NODE_DIR = SESSIONS_DIR.parent

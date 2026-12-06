@@ -1,5 +1,24 @@
 ## Changelog
 
+### v0.53.6 - Mesh gRPC integration for worker messaging
+
+Beast mesh integration for reliable cross-machine message delivery via gRPC over Tailscale. Replaces SSH+tmux paste for remote workers with mesh routing. Workers run `beast-mesh mesh send` locally — mesh handles finding and delivering to the target node.
+
+**New features:**
+- `BRIDGE_MESH_ENABLED=1` env var enables mesh routing for bridge dispatch and `/workers` endpoint
+- `ClaudeBackend.send()` tries mesh first for remote workers, falls back to SSH on failure
+- `/workers` endpoint returns `beast-mesh mesh send <worker> '<msg>' --from <caller>` when mesh enabled
+- `mesh_send()` helper in claudecode.py — calls `beast-mesh mesh send --output-json`, accepts DELIVERED and QUEUED as success
+- `BRIDGE_MESH_BINARY` and `MESH_SECRET` env vars for binary path and auth configuration
+- Local workers (no host) continue using direct tmux paste — mesh only for cross-machine delivery
+
+**Architecture:**
+- Mesh daemons run on each machine (VPS: systemd, Mac Mini: launchd, Windows: scheduled task)
+- gRPC with shared secret auth via metadata interceptor
+- Router tries each configured node, skips on ErrWorkerNotFound, returns first success
+- Queue with 5-min TTL and exponential backoff for workers not at prompt
+- 7 new tests covering send, fallback, local bypass, and /workers protocol
+
 ### v0.53.5 - Deploy-configs API + test/mypy fixes
 
 - **POST /deploy-configs**: New admin endpoint deploys generated configs (CLAUDE.md, settings.json, config.toml) from `~/team/ref/machines/generated/` to worker machines via SSH/scp with hash comparison. Supports `machine` and `file` filters.

@@ -38,6 +38,9 @@ from shared import (
     ALERT_COOLDOWN,
     BOT_TOKEN,
     BRIDGE_BIND,
+    BRIDGE_MESH_BINARY,
+    BRIDGE_MESH_ENABLED,
+    BRIDGE_MESH_SECRET,
     BRIDGE_PUBLIC_URL,
     BRIDGE_SSH_TARGET,
     BRIDGE_URL,
@@ -486,6 +489,42 @@ def _release_flock(fd: int) -> None:
     os.close(fd)
 
 
+def _find_mesh_binary() -> str | None:
+    if BRIDGE_MESH_BINARY:
+        return BRIDGE_MESH_BINARY if os.path.isfile(BRIDGE_MESH_BINARY) else None
+    for name in ("beast-lee", "beast-mesh", "beast"):
+        found = _which_binary(name)
+        if found:
+            return found
+    return None
+
+
+def mesh_send(worker_name: str, text: str, sender: str = "bridge") -> bool:
+    binary = _find_mesh_binary()
+    if not binary:
+        return False
+    env = dict(os.environ)
+    if BRIDGE_MESH_SECRET:
+        env["MESH_SECRET"] = BRIDGE_MESH_SECRET
+    try:
+        r = _subprocess_runner.run(
+            [binary, "mesh", "send", worker_name, text, "--from", sender, "--output-json"],
+            capture_output=True,
+            timeout=10,
+            env=env,
+        )
+        if r.returncode == 0:
+            try:
+                data = json.loads(r.stdout)
+                return data.get("result") in ("DELIVERED", "QUEUED")
+            except (json.JSONDecodeError, ValueError):
+                pass
+        return False
+    except (subprocess.SubprocessError, OSError) as exc:
+        _log(_LOG_WARN, "mesh", f"send to {worker_name} failed: {exc}")
+        return False
+
+
 def tmux_exists(tmux_name: str, host: str | None = None, timeout: int = 3) -> bool:
     return _remote_run(["tmux", "has-session", "-t", tmux_name], host=host, timeout=timeout).returncode == 0
 
@@ -617,6 +656,12 @@ class ClaudeBackend:
         import bridge  # noqa: PLC0415  # circular: bridge imports claudecode
 
         host = bridge.get_worker_host(worker_name)
+        if host and BRIDGE_MESH_ENABLED:
+            ok = mesh_send(worker_name, text, sender="manager")
+            if ok:
+                _log(_LOG_INFO, "mesh", f"delivered to {worker_name} via mesh")
+                return True
+            _log(_LOG_WARN, "mesh", f"mesh send to {worker_name} failed, falling back to SSH")
         try:
             if not tmux_exists(tmux_name, host=host, timeout=TIMEOUT_TMUX_CHECK):
                 return False
