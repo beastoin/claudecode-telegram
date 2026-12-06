@@ -525,7 +525,7 @@ def mesh_send(worker_name: str, text: str, sender: str = "bridge") -> bool:
         if r.returncode == 0:
             try:
                 data = json.loads(r.stdout)
-                return data.get("result") in ("DELIVERED", "QUEUED")
+                return str(data.get("result", "")) == "DELIVERED"
             except (json.JSONDecodeError, ValueError):
                 pass
         return False

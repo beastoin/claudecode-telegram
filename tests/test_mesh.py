@@ -90,8 +90,8 @@ def test_mesh_send_returns_false_on_failure(monkeypatch, tmp_path):
     assert ok is False
 
 
-def test_mesh_send_queued_counts_as_success(monkeypatch, tmp_path):
-    """QUEUED result is treated as success (message will be delivered later)."""
+def test_mesh_send_queued_triggers_fallback(monkeypatch, tmp_path):
+    """QUEUED result returns False so the bridge falls back to SSH delivery."""
     import claudecode
 
     fake_binary = tmp_path / "beast-test"
@@ -108,7 +108,7 @@ def test_mesh_send_queued_counts_as_success(monkeypatch, tmp_path):
 
     monkeypatch.setattr(claudecode._subprocess_runner, "run", mock_run)
     ok = claudecode.mesh_send("busy-worker", "test")
-    assert ok is True
+    assert ok is False
 
 
 def test_claude_backend_uses_mesh_for_remote(monkeypatch):
