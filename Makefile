@@ -16,7 +16,8 @@ TRIASSIC4_PYTHON := python3.12
 TOKEN = $(shell grep '^TELEGRAM_BOT_TOKEN=' $(TEST_ENV) 2>/dev/null | cut -d= -f2)
 
 .PHONY: test test-fast test-full test-remote test-pytest lint check cd help \
-        start stop restart status health logs deploy dev
+        start stop restart status health logs deploy dev \
+        mesh-status mesh-health mesh-logs mesh-verify mesh-verify-live mesh-restart mesh-deploy
 
 help: ## Show available targets
 	@grep -E '^[a-z].*:.*## ' $(MAKEFILE_LIST) | sort | awk -F ':.*## ' '{printf "  %-20s %s\n", $$1, $$2}'
@@ -153,3 +154,64 @@ dev: ## Dev loop: lint + fast tests (no restart)
 	@$(MAKE) check
 	@echo ""
 	@$(MAKE) test-fast
+
+# ── Mesh Daemon ──────────────────────────────────────────────────────
+
+MESH_ENV := $(HOME)/.config/claudecode-telegram/mesh.env
+MESH_BIN := $(HOME)/bin/beast-mesh
+MESH_SRC := $(HOME)/claudecode-telegram/.local/beast
+
+mesh-status: ## Show mesh daemon status + worker count
+	@source "$(MESH_ENV)" && export MESH_SECRET && \
+		$(MESH_BIN) mesh daemon status && echo "" && \
+		$(MESH_BIN) mesh status 2>&1 | head -15
+
+mesh-health: ## Show mesh daemon health (HTTP API)
+	@source "$(MESH_ENV)" && \
+		curl -sf -H "X-Mesh-Secret: $$MESH_SECRET" http://127.0.0.1:10051/health | \
+		python3 -I -c "import sys,json; d=json.load(sys.stdin); \
+		print(f'status: {d[\"status\"]}'); \
+		print(f'local:  {d[\"local_workers\"]} workers'); \
+		print(f'peers:  {d[\"peer_workers\"]} workers'); \
+		print(f'queue:  {d[\"queue_depth\"]}'); \
+		print(f'uptime: {d[\"uptime\"]}s')" \
+		|| echo "ERROR: mesh HTTP API not responding on :10051"
+
+mesh-logs: ## Tail mesh daemon logs
+	@source "$(MESH_ENV)" && export MESH_SECRET && $(MESH_BIN) mesh daemon logs 2>&1 | tail -30
+
+mesh-verify: ## Run offline mesh e2e verification (18 tests)
+	@source "$(MESH_ENV)" && export MESH_SECRET && bash tests/verify_mesh_e2e.sh
+
+mesh-verify-live: ## Run LIVE mesh e2e verification — sends to Telegram (13 tests)
+	@bash tests/verify_mesh_e2e_live.sh
+
+mesh-restart: ## Restart mesh daemon with current binary
+	@source "$(MESH_ENV)" && export MESH_SECRET && \
+		$(MESH_BIN) mesh daemon stop && sleep 2 && \
+		export MESH_INBOUND=1 TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID && \
+		$(MESH_BIN) mesh daemon start && sleep 3 && \
+		$(MESH_BIN) mesh daemon status
+
+mesh-build: ## Build mesh binary from riku/mesh-grpc
+	@cd $(MESH_SRC) && TAGS=mesh make build && \
+		echo "Built $$(ls -lh beast | awk '{print $$5}') binary"
+
+mesh-deploy: ## Build → install → restart → verify mesh daemon
+	@echo "═══ Step 1/4: Build ═══"
+	@$(MAKE) mesh-build
+	@echo ""
+	@echo "═══ Step 2/4: Stop daemon ═══"
+	@source "$(MESH_ENV)" && export MESH_SECRET && $(MESH_BIN) mesh daemon stop || true
+	@sleep 2
+	@echo ""
+	@echo "═══ Step 3/4: Install + start ═══"
+	@cp $(MESH_SRC)/beast $(MESH_BIN)
+	@source "$(MESH_ENV)" && export MESH_SECRET MESH_INBOUND=1 TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID && \
+		$(MESH_BIN) mesh daemon start
+	@sleep 3
+	@echo ""
+	@echo "═══ Step 4/4: Verify ═══"
+	@$(MAKE) mesh-verify
+	@echo ""
+	@echo "✅ Mesh deploy complete"
