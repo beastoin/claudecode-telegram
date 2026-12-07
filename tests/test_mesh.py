@@ -5,6 +5,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+beast_mesh = pytest.importorskip("beast_mesh", reason="beast_mesh SDK not installed")
+
 
 @pytest.fixture(autouse=True)
 def _bridge_env(monkeypatch, tmp_path):
@@ -45,11 +47,9 @@ def _reset_mesh_client(monkeypatch):
 def test_mesh_send_uses_sdk(monkeypatch):
     """mesh_send() uses the Python SDK gRPC client."""
     import claudecode
-    from beast_mesh import SendResult, SendResultCode
-
     mock_client = MagicMock()
-    mock_client.send.return_value = SendResult(
-        result=SendResultCode.DELIVERED, error="", message_id="abc123"
+    mock_client.send.return_value = beast_mesh.SendResult(
+        result=beast_mesh.SendResultCode.DELIVERED, error="", message_id="abc123"
     )
     monkeypatch.setattr(claudecode, "_mesh_client", mock_client)
     monkeypatch.setattr(claudecode, "BRIDGE_MESH_ENABLED", True)
@@ -75,11 +75,10 @@ def test_mesh_send_returns_false_on_failure(monkeypatch):
 def test_mesh_send_queued_returns_false(monkeypatch):
     """QUEUED result returns False — mesh daemon accepted but couldn't deliver."""
     import claudecode
-    from beast_mesh import SendResult, SendResultCode
 
     mock_client = MagicMock()
-    mock_client.send.return_value = SendResult(
-        result=SendResultCode.QUEUED, error="", message_id="def456"
+    mock_client.send.return_value = beast_mesh.SendResult(
+        result=beast_mesh.SendResultCode.QUEUED, error="", message_id="def456"
     )
     monkeypatch.setattr(claudecode, "_mesh_client", mock_client)
     monkeypatch.setattr(claudecode, "BRIDGE_MESH_ENABLED", True)
