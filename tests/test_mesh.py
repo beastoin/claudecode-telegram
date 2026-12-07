@@ -1,8 +1,7 @@
 """Tests for mesh gRPC integration in bridge dispatch and /workers endpoint."""
 
-import json
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -34,75 +33,57 @@ def _bridge_env(monkeypatch, tmp_path):
     bridge.worker_manager.invalidate_sessions_cache()
 
 
-def test_mesh_send_calls_binary(monkeypatch, tmp_path):
-    """mesh_send() calls the beast binary with correct args."""
+@pytest.fixture(autouse=True)
+def _reset_mesh_client(monkeypatch):
+    """Reset the cached SDK client between tests."""
     import claudecode
+    monkeypatch.setattr(claudecode, "_mesh_client", None)
+    yield
+    claudecode._mesh_client = None
 
-    monkeypatch.setattr(claudecode, "BRIDGE_MESH_SECRET", "testsecret")
 
-    fake_binary = tmp_path / "beast-test"
-    fake_binary.write_text("#!/bin/sh\necho ok")
-    fake_binary.chmod(0o755)
-    monkeypatch.setattr(claudecode, "BRIDGE_MESH_BINARY", str(fake_binary))
+def test_mesh_send_uses_sdk(monkeypatch):
+    """mesh_send() uses the Python SDK gRPC client."""
+    import claudecode
+    from beast_mesh import SendResult, SendResultCode
 
-    captured_args = {}
+    mock_client = MagicMock()
+    mock_client.send.return_value = SendResult(
+        result=SendResultCode.DELIVERED, error="", message_id="abc123"
+    )
+    monkeypatch.setattr(claudecode, "_mesh_client", mock_client)
+    monkeypatch.setattr(claudecode, "BRIDGE_MESH_ENABLED", True)
 
-    def mock_run(args, **kwargs):
-        captured_args["args"] = args
-        captured_args["env"] = kwargs.get("env", {})
-        result = MagicMock()
-        result.returncode = 0
-        result.stdout = json.dumps({"result": "DELIVERED", "message_id": "abc123"})
-        return result
-
-    monkeypatch.setattr(claudecode._subprocess_runner, "run", mock_run)
     ok = claudecode.mesh_send("riku", "hello from lee", sender="lee")
     assert ok is True
-    assert captured_args["args"] == [
-        str(fake_binary), "mesh", "send", "riku", "hello from lee",
-        "--from", "lee", "--output-json",
-    ]
-    assert captured_args["env"]["MESH_SECRET"] == "testsecret"
+    mock_client.send.assert_called_once_with(from_="lee", to="riku", body="hello from lee")
 
 
-def test_mesh_send_returns_false_on_failure(monkeypatch, tmp_path):
-    """mesh_send() returns False when binary exits non-zero."""
+def test_mesh_send_returns_false_on_failure(monkeypatch):
+    """mesh_send() returns False when SDK raises an exception."""
     import claudecode
 
-    fake_binary = tmp_path / "beast-test"
-    fake_binary.write_text("#!/bin/sh\nexit 1")
-    fake_binary.chmod(0o755)
-    monkeypatch.setattr(claudecode, "BRIDGE_MESH_BINARY", str(fake_binary))
-    monkeypatch.setattr(claudecode, "BRIDGE_MESH_SECRET", "")
+    mock_client = MagicMock()
+    mock_client.send.side_effect = Exception("connection refused")
+    monkeypatch.setattr(claudecode, "_mesh_client", mock_client)
+    monkeypatch.setattr(claudecode, "BRIDGE_MESH_ENABLED", True)
 
-    def mock_run(args, **kwargs):
-        result = MagicMock()
-        result.returncode = 1
-        result.stdout = ""
-        return result
-
-    monkeypatch.setattr(claudecode._subprocess_runner, "run", mock_run)
     ok = claudecode.mesh_send("nobody", "test")
     assert ok is False
 
 
-def test_mesh_send_queued_returns_false(monkeypatch, tmp_path):
+def test_mesh_send_queued_returns_false(monkeypatch):
     """QUEUED result returns False — mesh daemon accepted but couldn't deliver."""
     import claudecode
+    from beast_mesh import SendResult, SendResultCode
 
-    fake_binary = tmp_path / "beast-test"
-    fake_binary.write_text("#!/bin/sh\necho ok")
-    fake_binary.chmod(0o755)
-    monkeypatch.setattr(claudecode, "BRIDGE_MESH_BINARY", str(fake_binary))
-    monkeypatch.setattr(claudecode, "BRIDGE_MESH_SECRET", "")
+    mock_client = MagicMock()
+    mock_client.send.return_value = SendResult(
+        result=SendResultCode.QUEUED, error="", message_id="def456"
+    )
+    monkeypatch.setattr(claudecode, "_mesh_client", mock_client)
+    monkeypatch.setattr(claudecode, "BRIDGE_MESH_ENABLED", True)
 
-    def mock_run(args, **kwargs):
-        result = MagicMock()
-        result.returncode = 0
-        result.stdout = json.dumps({"result": "QUEUED", "message_id": "def456"})
-        return result
-
-    monkeypatch.setattr(claudecode._subprocess_runner, "run", mock_run)
     ok = claudecode.mesh_send("busy-worker", "test")
     assert ok is False
 

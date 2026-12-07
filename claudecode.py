@@ -22,9 +22,17 @@ from pathlib import Path
 from typing import (
     IO,
     TYPE_CHECKING,
+    Any,
     Protocol,
     cast,
 )
+
+try:
+    from beast_mesh import MeshClient, NodeConfig, SendResultCode
+except ImportError:
+    MeshClient = None  # type: ignore[assignment,misc]
+    NodeConfig = None  # type: ignore[assignment,misc]
+    SendResultCode = None  # type: ignore[assignment,misc]
 
 from shared import (
     _CHECKIN_NOTE_PATH,
@@ -38,7 +46,7 @@ from shared import (
     ALERT_COOLDOWN,
     BOT_TOKEN,
     BRIDGE_BIND,
-    BRIDGE_MESH_BINARY,
+    BRIDGE_MESH_ENABLED,
     BRIDGE_MESH_SECRET,
     BRIDGE_PUBLIC_URL,
     BRIDGE_SSH_TARGET,
@@ -497,66 +505,61 @@ def _release_flock(fd: int) -> None:
     os.close(fd)
 
 
-def _find_mesh_binary() -> str | None:
-    if BRIDGE_MESH_BINARY:
-        return BRIDGE_MESH_BINARY if os.path.isfile(BRIDGE_MESH_BINARY) else None
-    for name in ("beast-lee", "beast-mesh", "beast"):
-        found = _which_binary(name)
-        if found:
-            return found
-    return None
+def _get_mesh_client() -> object | None:
+    """Lazily create a MeshClient using the Python SDK (gRPC, no subprocess)."""
+    global _mesh_client
+    if _mesh_client is not None:
+        return _mesh_client
+    if not BRIDGE_MESH_ENABLED:
+        return None
+    if MeshClient is None:
+        _log(_LOG_WARN, "mesh", "beast_mesh SDK not installed — mesh disabled")
+        return None
+    secret = BRIDGE_MESH_SECRET or os.environ.get("MESH_SECRET", "")
+    _mesh_client = MeshClient(
+        nodes=[NodeConfig("local", "127.0.0.1:10050")],
+        secret=secret,
+        timeout=5.0,
+    )
+    _log(_LOG_INFO, "mesh", "SDK client initialized (gRPC)")
+    return _mesh_client
 
 
-def _mesh_lifecycle(worker_name: str, event: str) -> bool:
-    binary = _find_mesh_binary()
-    if not binary:
-        return False
-    env = dict(os.environ)
-    if BRIDGE_MESH_SECRET:
-        env["MESH_SECRET"] = BRIDGE_MESH_SECRET
-    try:
-        r = _subprocess_runner.run(
-            [binary, "mesh", event, worker_name],
-            capture_output=True,
-            timeout=5,
-            env=env,
-        )
-        return r.returncode == 0
-    except (subprocess.SubprocessError, OSError) as exc:
-        _log(_LOG_WARN, "mesh", f"{event} {worker_name} failed: {exc}")
-        return False
+_mesh_client = None
 
 
 def mesh_worker_up(worker_name: str) -> bool:
-    return _mesh_lifecycle(worker_name, "worker-up")
+    client = _get_mesh_client()
+    if not client:
+        return False
+    try:
+        client.worker_up(worker_name)
+        return True
+    except Exception as exc:
+        _log(_LOG_WARN, "mesh", f"worker-up {worker_name} failed: {exc}")
+        return False
 
 
 def mesh_worker_down(worker_name: str) -> bool:
-    return _mesh_lifecycle(worker_name, "worker-down")
+    client = _get_mesh_client()
+    if not client:
+        return False
+    try:
+        client.worker_down(worker_name)
+        return True
+    except Exception as exc:
+        _log(_LOG_WARN, "mesh", f"worker-down {worker_name} failed: {exc}")
+        return False
 
 
 def mesh_send(worker_name: str, text: str, sender: str = "bridge") -> bool:
-    binary = _find_mesh_binary()
-    if not binary:
+    client = _get_mesh_client()
+    if not client:
         return False
-    env = dict(os.environ)
-    if BRIDGE_MESH_SECRET:
-        env["MESH_SECRET"] = BRIDGE_MESH_SECRET
     try:
-        r = _subprocess_runner.run(
-            [binary, "mesh", "send", worker_name, text, "--from", sender, "--output-json"],
-            capture_output=True,
-            timeout=10,
-            env=env,
-        )
-        if r.returncode == 0:
-            try:
-                data = json.loads(r.stdout)
-                return str(data.get("result", "")) == "DELIVERED"
-            except (json.JSONDecodeError, ValueError):
-                pass
-        return False
-    except (subprocess.SubprocessError, OSError) as exc:
+        result = client.send(from_=sender, to=worker_name, body=text)
+        return SendResultCode is not None and result.result == SendResultCode.DELIVERED
+    except Exception as exc:
         _log(_LOG_WARN, "mesh", f"send to {worker_name} failed: {exc}")
         return False
 
@@ -1629,6 +1632,17 @@ def export_hook_env(tmux_name: str, backend: str = DEFAULT_WORKER_BACKEND, host:
     bridge_url_val = (BRIDGE_PUBLIC_URL or BRIDGE_URL) if host else BRIDGE_URL
     _remote_run(
         ["tmux", "set-environment", "-t", tmux_name, "BRIDGE_URL", bridge_url_val],
+        host=host,
+        timeout=TIMEOUT_TMUX_CHECK,
+    )
+    if BRIDGE_MESH_SECRET:
+        _remote_run(
+            ["tmux", "set-environment", "-t", tmux_name, "MESH_SECRET", BRIDGE_MESH_SECRET],
+            host=host,
+            timeout=TIMEOUT_TMUX_CHECK,
+        )
+    _remote_run(
+        ["tmux", "set-environment", "-t", tmux_name, "SESSION_NAME", tmux_name],
         host=host,
         timeout=TIMEOUT_TMUX_CHECK,
     )
