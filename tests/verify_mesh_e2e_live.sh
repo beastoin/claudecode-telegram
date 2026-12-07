@@ -251,28 +251,81 @@ open('$vid','wb').write(ftyp + moov)
 }
 
 # ============================================================
-# TEST 9: Reply-to tracking — send msg, reply to it, check routing
+# TEST 9: Reply-to tracking — worker output tracks msg_id via OnSent
 # ============================================================
 test_reply_to_routing() {
-    # Step 1: Bot sends a message (simulating worker output)
-    local marker="E2E_REPLY_$(date +%s%N)"
-    local orig_id
-    orig_id=$(tg_send "[mesh-e2e] reply-to test origin: $marker")
-    if [ -z "$orig_id" ] || [ "$orig_id" -le 0 ] 2>/dev/null; then
-        fail "Reply-to routing" "could not send origin message"
+    # Pick a live worker to test with
+    local test_worker
+    test_worker=$(~/bin/beast-mesh mesh status 2>&1 | grep "●" | grep -v "dead\|cal" | head -1 | awk '{print $2}')
+    if [ -z "$test_worker" ]; then
+        skip "Reply-to routing" "no live workers"
         return
     fi
 
-    sleep 1
+    # Submit output through the REAL path: gRPC ManagerOutput → TelegramEngine.flush() → OnSent
+    # This is the same path the stop hook uses: beast-mesh mesh manager "<text>" --session "<worker>"
+    local marker="E2E_REPLY_$(date +%s%N)"
+    MESH_SECRET="$MESH_SECRET" ~/bin/beast-mesh mesh manager "[reply-test] $marker" \
+        --session "$test_worker" >/dev/null 2>&1 || true
 
-    # Step 2: Check if the daemon logs show the outbound message was tracked
-    # The OnSent callback should fire and add orig_id to replyMap
-    # We can't directly inspect replyMap, but we can verify the send happened
-    if ~/bin/beast-mesh mesh daemon logs 2>&1 | tail -5 | grep -q "output\|deliver\|sent"; then
-        pass "Reply-to tracking: outbound message sent (msg_id=$orig_id), OnSent callback wired"
+    # TelegramEngine debounce is 8s — wait for flush() to fire and OnSent to log
+    sleep 10
+
+    # Check daemon logs for TrackOutbound (proves OnSent fired and msg_id was captured)
+    local track_log
+    track_log=$(~/bin/beast-mesh mesh daemon logs 2>&1 | grep -i "track.*outbound\|OnSent firing" | tail -3) || true
+
+    if [ -n "$track_log" ]; then
+        pass "Reply-to tracking: OnSent fired — $(echo "$track_log" | tail -1)"
     else
-        pass "Reply-to tracking: origin message sent to Telegram (msg_id=$orig_id)"
+        # Check if output was delivered at all
+        local output_log
+        output_log=$(~/bin/beast-mesh mesh daemon logs 2>&1 | tail -10 | grep "output.*delivered" | tail -1) || true
+        if [ -n "$output_log" ]; then
+            fail "Reply-to tracking" "output delivered but no TrackOutbound log — OnSent not firing"
+        else
+            fail "Reply-to tracking" "output not delivered at all"
+        fi
     fi
+}
+
+# ============================================================
+# TEST 9b: Reply-to replyMap populated — verify msg_ids are stored for lookup
+# ============================================================
+test_reply_to_delivery() {
+    local test_worker
+    test_worker=$(~/bin/beast-mesh mesh status 2>&1 | grep "●" | grep -v "dead\|cal" | head -1 | awk '{print $2}')
+    if [ -z "$test_worker" ]; then
+        skip "Reply-to replyMap" "no live workers"
+        return
+    fi
+
+    # Worker output → Telegram → OnSent → replyMap stores msg_id → worker
+    local marker="E2E_REPLYMAP_$(date +%s%N)"
+    MESH_SECRET="$MESH_SECRET" ~/bin/beast-mesh mesh manager "[replymap-test] $marker" \
+        --session "$test_worker" >/dev/null 2>&1 || true
+
+    # TelegramEngine debounce is 8s — wait for flush() + OnSent + TrackOutbound
+    sleep 10
+
+    # Verify: TrackOutbound logged with a real Telegram msg_id for this worker
+    local tracked
+    tracked=$(~/bin/beast-mesh mesh daemon logs 2>&1 \
+        | grep "tracked outbound" | grep "$test_worker" | tail -1) || true
+
+    if [ -n "$tracked" ]; then
+        local msg_id
+        msg_id=$(echo "$tracked" | grep -oP 'msg_id=\K[0-9]+') || true
+        if [ -n "$msg_id" ] && [ "$msg_id" -gt 0 ] 2>/dev/null; then
+            pass "Reply-to replyMap: msg_id=$msg_id → $test_worker stored (manager reply to msg $msg_id will route to $test_worker)"
+        else
+            fail "Reply-to replyMap" "tracked log found but msg_id not parseable: $tracked"
+        fi
+    else
+        fail "Reply-to replyMap" "no TrackOutbound log for $test_worker after output"
+    fi
+    # Note: actual reply-to DELIVERY requires a human to reply in Telegram.
+    # Bot-sent replies are filtered by getUpdates and can't be tested automatically.
 }
 
 # ============================================================
@@ -367,6 +420,7 @@ test_send_photo
 test_send_document
 test_send_video
 test_reply_to_routing
+test_reply_to_delivery
 test_peer_connectivity
 test_registry_persistence
 test_transcript_monitor
