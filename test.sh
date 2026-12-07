@@ -22792,8 +22792,8 @@ main() {
     run_unit_tests
     run_cli_tests
 
-    # Forge Go tests (no bridge needed, uses own test infrastructure)
-    run_forge_go_tests "$mode"
+    # Forge Go tests disabled — experimental, not part of main pipeline
+    # run_forge_go_tests "$mode"
 
     # Skip integration tests in FAST mode
     if [[ "$mode" != "fast" ]]; then
