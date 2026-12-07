@@ -13831,11 +13831,11 @@ def mock_remote(cmd, host=None, **kwargs):
 with patch('bridge._remote_run', side_effect=mock_remote):
     bridge.export_hook_env('claude-prod-ren', host='mac-mini')
 
-# 7 calls: 1 show-environment guard + 5 set-environment + 1 echo HOME
-assert len(calls) == 7, f'Expected 7 calls (1 guard + 5 set-env + 1 echo HOME), got {len(calls)}'
+# 1 show-environment guard + 6 set-environment (PORT, TMUX_PREFIX, SESSIONS_DIR, WORKER_BACKEND, BRIDGE_URL, SESSION_NAME) + 1 echo HOME
+assert len(calls) == 8, f'Expected 8 calls (1 guard + 6 set-env + 1 echo HOME), got {len(calls)}'
 assert all(c['host'] == 'mac-mini' for c in calls), f'All calls should target mac-mini'
 set_env_calls = [c for c in calls if 'set-environment' in ' '.join(c['cmd']) and 'show' not in ' '.join(c['cmd'])]
-assert len(set_env_calls) == 5, f'Expected 5 set-environment calls, got {len(set_env_calls)}'
+assert len(set_env_calls) == 6, f'Expected 6 set-environment calls, got {len(set_env_calls)}'
 print('OK')
 " 2>/dev/null | grep -q "OK"; then
         success "export_hook_env dispatches to _remote_run with host"
