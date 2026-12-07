@@ -22,17 +22,9 @@ from pathlib import Path
 from typing import (
     IO,
     TYPE_CHECKING,
-    Any,
     Protocol,
     cast,
 )
-
-try:
-    from beast_mesh import MeshClient, NodeConfig, SendResultCode
-except ImportError:
-    MeshClient = None  # type: ignore[assignment,misc]
-    NodeConfig = None  # type: ignore[assignment,misc]
-    SendResultCode = None  # type: ignore[assignment,misc]
 
 from shared import (
     _CHECKIN_NOTE_PATH,
@@ -176,10 +168,21 @@ from shared import (
     get_app_context,
 )
 
+_beast_mesh_available = False
+try:
+    from beast_mesh import MeshClient, NodeConfig, SendResultCode
+
+    _beast_mesh_available = True
+except ImportError:
+    pass
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from bridge import Machine
+
+    if not _beast_mesh_available:
+        from beast_mesh import MeshClient, NodeConfig, SendResultCode
 
 
 class ProcessRegistry:
@@ -505,14 +508,14 @@ def _release_flock(fd: int) -> None:
     os.close(fd)
 
 
-def _get_mesh_client() -> object | None:
+def _get_mesh_client() -> MeshClient | None:
     """Lazily create a MeshClient using the Python SDK (gRPC, no subprocess)."""
     global _mesh_client
     if _mesh_client is not None:
         return _mesh_client
     if not BRIDGE_MESH_ENABLED:
         return None
-    if MeshClient is None:
+    if not _beast_mesh_available:
         _log(_LOG_WARN, "mesh", "beast_mesh SDK not installed — mesh disabled")
         return None
     secret = BRIDGE_MESH_SECRET or os.environ.get("MESH_SECRET", "")
@@ -525,7 +528,7 @@ def _get_mesh_client() -> object | None:
     return _mesh_client
 
 
-_mesh_client = None
+_mesh_client: MeshClient | None = None
 
 
 def mesh_worker_up(worker_name: str) -> bool:
@@ -558,7 +561,7 @@ def mesh_send(worker_name: str, text: str, sender: str = "bridge") -> bool:
         return False
     try:
         result = client.send(from_=sender, to=worker_name, body=text)
-        return SendResultCode is not None and result.result == SendResultCode.DELIVERED
+        return bool(result.result == SendResultCode.DELIVERED)
     except Exception as exc:
         _log(_LOG_WARN, "mesh", f"send to {worker_name} failed: {exc}")
         return False
