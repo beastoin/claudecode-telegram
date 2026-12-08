@@ -168,12 +168,13 @@ class TestSendExampleWindows:
             workers = wm.get_workers(caller_from="localworker")
 
         assert len(workers) == 1
-        w = workers[0]
-        assert w["protocol"] == "mesh"
-        assert "beast-mesh mesh send winworker" in w["send_example"]
+        se = workers[0]["send_example"]
+        assert "powershell" in se.lower() or "PowerShell" in se
+        assert "tmux load-buffer" in se
+        assert "claude-test-winworker" in se
 
-    def test_send_example_mesh_for_linux_peer(self, tmp_path):
-        """Linux workers also get mesh send_example (all workers use mesh)."""
+    def test_send_example_bash_for_linux_peer_unchanged(self, tmp_path):
+        """Linux workers still get bash-style send_example (no regression)."""
         import bridge
 
         self._make_registry(tmp_path, {
@@ -190,9 +191,10 @@ class TestSendExampleWindows:
 
         workers = wm.get_workers(caller_from=None)
         assert len(workers) == 1
-        w = workers[0]
-        assert w["protocol"] == "mesh"
-        assert "beast-mesh mesh send linworker" in w["send_example"]
+        se = workers[0]["send_example"]
+        assert "echo " in se
+        assert "tmux load-buffer -" in se
+        assert "powershell" not in se.lower()
 
 
 # ── 3. _remote_run wraps in PowerShell for Windows hosts ─────────────────
@@ -339,6 +341,54 @@ class TestTmuxEnvWindows:
         # Must NOT use bash eval
         all_remote = " ".join(str(a) for c in remote_calls for a in c)
         assert 'eval "$(tmux show-environment -s)"' not in all_remote
+
+
+# ── 6. _get_worker_os_family helper ──────────────────────────────────────
+
+class TestGetWorkerOsFamily:
+    def test_returns_windows_for_windows_host(self):
+        """_get_worker_os_family returns 'windows' for a worker on a Windows machine."""
+        import bridge
+
+        win_machine = bridge.Machine(
+            id="winbox",
+            ssh_target="windows-triassic-6",
+            bridge_base_url="http://100.125.36.102:8271",
+            home_root="C:/Users/beastoinagents",
+            os_family="windows",
+        )
+        catalog = {"winbox": win_machine}
+
+        with patch.object(bridge, "get_machine_catalog", return_value=catalog), \
+             patch.object(bridge, "get_worker_host", return_value="windows-triassic-6"):
+            result = bridge._get_worker_os_family("testworker")
+        assert result == "windows"
+
+    def test_returns_linux_for_local_worker(self):
+        """Local workers (no host) return the bridge os_family (linux)."""
+        import bridge
+
+        with patch.object(bridge, "get_worker_host", return_value=None):
+            result = bridge._get_worker_os_family("localworker")
+        assert result in ("linux", "darwin")
+
+    def test_returns_linux_for_linux_host(self):
+        """Workers on linux hosts return 'linux'."""
+        import bridge
+
+        lin_machine = bridge.Machine(
+            id="vps",
+            ssh_target="linux-host",
+            bridge_base_url="http://localhost:8271",
+            home_root="/home/claude",
+            os_family="linux",
+        )
+        catalog = {"vps": lin_machine}
+
+        with patch.object(bridge, "get_machine_catalog", return_value=catalog), \
+             patch.object(bridge, "get_worker_host", return_value="linux-host"):
+            result = bridge._get_worker_os_family("linworker")
+        assert result == "linux"
 
 
 # ── 7. _wrap_for_caller handles Windows caller ──────────────────────────

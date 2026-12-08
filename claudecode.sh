@@ -38,17 +38,15 @@ load_config() {
     SESSION_NAME=$(get_session_name)
     if [ -z "$SESSION_NAME" ]; then exit 0; fi
 
-    local _tmux_bridge_url _tmux_prefix _tmux_sessions_dir _tmux_port _tmux_mesh_secret
+    local _tmux_bridge_url _tmux_prefix _tmux_sessions_dir _tmux_port
     _tmux_bridge_url="$(get_tmux_env BRIDGE_URL)"
     _tmux_prefix="$(get_tmux_env TMUX_PREFIX)"
     _tmux_sessions_dir="$(get_tmux_env SESSIONS_DIR)"
     _tmux_port="$(get_tmux_env PORT)"
-    _tmux_mesh_secret="$(get_tmux_env MESH_SECRET)"
     BRIDGE_URL="${_tmux_bridge_url:-${BRIDGE_URL:-}}"
     TMUX_PREFIX="${_tmux_prefix:-${TMUX_PREFIX:-}}"
     SESSIONS_DIR="${_tmux_sessions_dir:-${SESSIONS_DIR:-}}"
     BRIDGE_PORT="${_tmux_port:-${PORT:-}}"
-    MESH_SECRET="${_tmux_mesh_secret:-${MESH_SECRET:-}}"
 }
 
 # Extract worker name from session name. Sets BRIDGE_SESSION or exits.
@@ -120,6 +118,7 @@ hook_stop() {
     if [ ! -f "$SESSION_DIR/chat_id" ]; then exit 0; fi
     if [ ! -f "$TRANSCRIPT_PATH" ]; then exit 0; fi
 
+    BRIDGE_ENDPOINT=$(bridge_endpoint /outputs)
     HOOK_LOG="/tmp/hook-debug-${BRIDGE_SESSION}.log"
     JSONL_HEALTHY=true
     TEXT=""
@@ -190,8 +189,8 @@ hook_stop() {
         echo "[$(date +%T)] HEALTH ALERT sent: jsonl_stale age=${TRANSCRIPT_AGE}s" >> "$HOOK_LOG"
     fi
 
-    # Forward to manager via mesh (non-blocking, background)
-    _forward_to_manager "$TEXT" "$SESSION_NAME" "$SESSION_ID" &
+    # Forward to bridge via curl+jq (non-blocking, background)
+    _forward_to_bridge "$TEXT" "$BRIDGE_SESSION" "$BRIDGE_ENDPOINT" "$SESSION_ID" &
 
     rm -f "$SESSION_DIR/pending"
 }
@@ -253,32 +252,32 @@ _tmux_capture_extract() {
     '
 }
 
-# Forward text to manager via mesh daemon
-_forward_to_manager() {
-    local text="$1" session="$2" session_id="${3:-}"
+# Forward text to bridge via curl+jq (replaces forward-to-bridge.py)
+_forward_to_bridge() {
+    local text="$1" session="$2" endpoint="$3" session_id="${4:-}"
 
-    local mesh_bin=""
-    for candidate in beast-mesh "$HOME/bin/beast-mesh" "$HOME/.local/bin/beast-mesh" \
-                     beast-mesh.exe "$HOME/bin/beast-mesh.exe" "$HOME/beast-mesh.exe"; do
-        if command -v "$candidate" &>/dev/null 2>&1 || [ -x "$candidate" ] || [ -f "$candidate" ]; then
-            mesh_bin="$candidate"
-            break
+    # Use timeout/gtimeout if available
+    local timeout_cmd="timeout"
+    if ! command -v timeout &>/dev/null; then
+        if command -v gtimeout &>/dev/null; then
+            timeout_cmd="gtimeout"
+        else
+            timeout_cmd=""
         fi
-    done
-
-    if [ -z "$mesh_bin" ]; then
-        local hook_log="/tmp/hook-debug-${session#*-*-}.log"
-        echo "[$(date +%T)] FORWARD FAILED: beast-mesh binary not found" >> "$hook_log"
-        return 1
     fi
 
-    local args=("$mesh_bin" mesh manager "$text" --session "$session")
+    local payload
     if [ -n "$session_id" ]; then
-        args+=(--session-id "$session_id")
+        payload=$(jq -n --arg s "$session" --arg t "$text" --arg sid "$session_id" \
+            '{session: $s, text: $t, source: $s, session_id: $sid}')
+    else
+        payload=$(jq -n --arg s "$session" --arg t "$text" \
+            '{session: $s, text: $t, source: $s}')
     fi
 
-    export MESH_SECRET="${MESH_SECRET:-}"
-    "${args[@]}" >/dev/null 2>&1
+    ${timeout_cmd:+$timeout_cmd 10} curl -s -m 10 -X POST "$endpoint" \
+        -H "Content-Type: application/json" \
+        -d "$payload" >/dev/null 2>&1
 }
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -263,8 +263,9 @@ def test_workers_send_example_ssh_for_teleported():
     workers = bridge.worker_manager.get_workers()
     ren = next((w for w in workers if w['name'] == 'ren'), None)
     assert ren is not None, f'ren not in workers: {[w["name"] for w in workers]}'
-    assert ren['protocol'] == 'mesh', f'expected mesh protocol: {ren}'
-    assert 'beast-mesh mesh send ren' in ren['send_example'], f'should use mesh send: {ren["send_example"]}'
+    assert ren['protocol'] == 'tmux', f'expected tmux protocol: {ren}'
+    assert 'ssh' in ren['send_example'], f'teleported worker should have ssh in send_example: {ren["send_example"]}'
+    assert 'beastoin-agents-f1-mac-mini' in ren['send_example'], f'should reference mac mini host: {ren["send_example"]}'
 
     import shutil
     shutil.rmtree(tmp)
@@ -299,9 +300,11 @@ def test_workers_from_caller_remote_to_local_peer():
     workers = bridge.worker_manager.get_workers(caller_from='kai')
     mon = next((w for w in workers if w['name'] == 'mon'), None)
     assert mon is not None, f'mon missing: {[w["name"] for w in workers]}'
-    assert mon['protocol'] == 'mesh', f'expected mesh protocol: {mon}'
-    assert 'beast-mesh mesh send mon' in mon['send_example'], \
-        f'expected mesh send for remote caller: {mon["send_example"]}'
+    assert mon['protocol'] == 'tmux', f'expected tmux protocol: {mon}'
+    assert 'ssh vps' in mon['send_example'], \
+        f'expected ssh vps wrap for remote caller to bridge-local peer, got: {mon["send_example"]}'
+    assert 'paste-buffer -p -r' in mon['send_example'], \
+        f'ssh wrap should still use paste-buffer -p -r: {mon["send_example"]}'
 
     import shutil
     shutil.rmtree(tmp)
@@ -336,9 +339,10 @@ def test_workers_from_caller_same_remote_machine_bare():
     workers = bridge.worker_manager.get_workers(caller_from='kai')
     luck = next((w for w in workers if w['name'] == 'luck'), None)
     assert luck is not None, f'luck missing: {[w["name"] for w in workers]}'
-    assert luck['protocol'] == 'mesh', f'expected mesh protocol: {luck}'
-    assert 'beast-mesh mesh send luck' in luck['send_example'], \
-        f'expected mesh send for same-machine peer: {luck["send_example"]}'
+    assert 'ssh' not in luck['send_example'], \
+        f'same-machine peers should not have ssh wrap, got: {luck["send_example"]}'
+    assert 'paste-buffer -p -r' in luck['send_example'], \
+        f'bare tmux should use paste-buffer: {luck["send_example"]}'
 
     import shutil
     shutil.rmtree(tmp)
@@ -372,9 +376,8 @@ def test_workers_from_caller_local_to_remote_peer():
     workers = bridge.worker_manager.get_workers(caller_from='mon')
     kai = next((w for w in workers if w['name'] == 'kai'), None)
     assert kai is not None
-    assert kai['protocol'] == 'mesh', f'expected mesh protocol: {kai}'
-    assert 'beast-mesh mesh send kai' in kai['send_example'], \
-        f'expected mesh send for local-to-remote peer: {kai["send_example"]}'
+    assert 'ssh beastoin-agents-f1-mac-mini' in kai['send_example'], \
+        f'expected ssh to mac-mini for bridge-local caller to remote peer: {kai["send_example"]}'
 
     import shutil
     shutil.rmtree(tmp)
@@ -1626,11 +1629,11 @@ def test_remote_dispatch_export_hook_env():
         with claudecode.remote_cache.lock:
             claudecode.remote_cache.home_dirs.update(saved_home)
 
-    # 1 show-environment guard + 6 set-environment (PORT, TMUX_PREFIX, SESSIONS_DIR, WORKER_BACKEND, BRIDGE_URL, SESSION_NAME) + 1 echo HOME
-    assert len(calls) == 8, f'Expected 8 calls (1 guard + 6 set-env + 1 echo HOME), got {len(calls)}'
+    # 7 calls: 1 show-environment guard + 5 set-environment + 1 echo HOME
+    assert len(calls) == 7, f'Expected 7 calls (1 guard + 5 set-env + 1 echo HOME), got {len(calls)}'
     assert all(c['host'] == 'mac-mini' for c in calls), f'All calls should target mac-mini'
     set_env_calls = [c for c in calls if 'set-environment' in ' '.join(c['cmd']) and 'show' not in ' '.join(c['cmd'])]
-    assert len(set_env_calls) == 6, f'Expected 6 set-environment calls, got {len(set_env_calls)}'
+    assert len(set_env_calls) == 5, f'Expected 5 set-environment calls, got {len(set_env_calls)}'
 
 
 def test_remote_dispatch_tmux_prompt_empty():

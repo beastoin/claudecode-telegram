@@ -5317,6 +5317,15 @@ def _machine_for_worker_host(host: str | None, machines: dict[str, Machine]) -> 
     )
 
 
+def _get_worker_os_family(name: str) -> str:
+    host = get_worker_host(name)
+    if host is None:
+        return claudecode._detect_os_family()
+    machines = get_machine_catalog()
+    machine = _machine_for_worker_host(host, machines)
+    return machine.os_family or "linux"
+
+
 def _get_machine_for_host(host: str | None) -> Machine | None:
     machines = get_machine_catalog()
     return _machine_for_worker_host(host, machines)
@@ -6402,21 +6411,40 @@ class WorkerManager:
                 else:
                     workers.append(self._pipe_worker_entry(name, peer_host, caller_host))
             else:
-                send_example = (
-                    f"source ~/.config/claudecode-telegram/mesh.env && "
-                    f'MESH_SECRET="$MESH_SECRET" beast-mesh mesh send {name} '
-                    f"'YOUR_NAME: your message here'"
-                )
+                tmux_name = info.get("tmux")
+                peer_os = _get_worker_os_family(name) if peer_host else claudecode._detect_os_family()
+                if peer_os == "windows":
+                    tmux_cmd = (
+                        f"'YOUR_NAME: your message here' | tmux load-buffer - ; "
+                        f"tmux paste-buffer -p -r -t {tmux_name} ; "
+                        f"Start-Sleep 1 ; tmux send-keys -t {tmux_name} Enter"
+                    )
+                else:
+                    tmux_cmd = (
+                        f"echo 'YOUR_NAME: your message here' | "
+                        f"tmux load-buffer - && "
+                        f"tmux paste-buffer -p -r -t {tmux_name} && "
+                        f"sleep 1 && tmux send-keys -t {tmux_name} Enter"
+                    )
+                send_example = self._wrap_for_caller(tmux_cmd, peer_host, caller_host, peer_os=peer_os)
+                if peer_host and caller_host == peer_host:
+                    note = f"On {peer_host} (same machine as caller). Uses paste-buffer -p. Always prefix your name."
+                elif peer_host:
+                    note = f"On {peer_host}. Uses SSH + paste-buffer -p (bracketed paste). Always prefix your name."
+                elif caller_host:
+                    note = f"On bridge host (cross-machine from caller). Uses SSH + paste-buffer -p. Always prefix your name."
+                else:
+                    note = "Uses paste-buffer -p (bracketed paste) for reliable delivery. Sleep 1s before Enter — TUI needs time to render. Always prefix your name."
                 workers.append(
                     cast(
                         "WorkerEndpointInfo",
                         {
                             "name": name,
                             "machine": peer_host or BRIDGE_SSH_TARGET,
-                            "protocol": "mesh",
-                            "address": name,
+                            "protocol": "tmux",
+                            "address": f"{peer_host}:{tmux_name}" if peer_host else tmux_name,
                             "send_example": send_example,
-                            "note": "Mesh delivery — runs locally, routes automatically.",
+                            "note": note,
                         },
                     )
                 )
@@ -6438,7 +6466,7 @@ class WorkerManager:
             "RECEIVING FILES: Manager sends files (images, PDFs, documents) — they appear as local paths you can read directly. "
             "SENDING FILES: Use [[image:/path/to/photo.png|caption]] for images (jpg/png/webp/bmp) and animations (gif/mp4), or [[file:/path/to/file|caption]] for documents, video (mp4/mov/avi — shows player), audio (mp3/m4a/flac — shows player), and voice (ogg/opus — voice bubble). "
             f'MESSAGING WORKERS: Run `curl -s "$BRIDGE_URL/workers?from={name}"` to discover other workers — returns JSON with a `send_example` field containing ready-to-use send commands wrapped correctly for your machine (auto-adds ssh when a peer lives elsewhere). Always call /workers?from={name} before messaging, never guess addresses. Never use POST /outputs to message another worker; /outputs only publishes your own worker output to Telegram. '
-            f""
+            f"NAME PREFIX: Always prefix your name in messages (e.g., '{name}: your message'). "
             f"REFRESH INSTRUCTIONS: Run `curl -s $BRIDGE_URL/checkin?name={name}` to re-read these instructions anytime. "
             f'WORKING DIRECTORY: To switch project directory (reloads CLAUDE.md), run `curl -s "$BRIDGE_URL/checkin?name={name}&cwd=/path/to/project"`. '
             f"BRIDGE API: {_worker_api_summary()}. "
@@ -9211,7 +9239,6 @@ def _registry_update_host(name: str, host: str | None) -> None:
         worker.pop("home_cwd", None)
         data.setdefault("workers", {})[name] = worker
         _save_registry(data)
-    claudecode.mesh_worker_up(name)
 
 
 def mark_hook_event(session_name: str) -> None:
@@ -9289,7 +9316,6 @@ def _registry_add(name: str, backend: str, chat_id: ChatId | None = None, host: 
             entry["host"] = host
         data["workers"][name] = cast(RegistryWorkerDict, entry)
         _save_registry(data)
-    claudecode.mesh_worker_up(name)
 
 
 def _registry_add_callback(
@@ -9323,7 +9349,6 @@ def _registry_remove(name: str) -> None:
             return
         data["workers"].pop(name, None)
         _save_registry(data)
-    claudecode.mesh_worker_down(name)
 
 
 def _set_worker_cwd(name: str, cwd: str) -> None:
@@ -11459,46 +11484,6 @@ def handle_approval_post(handler: Handler, token: str, data: dict[str, object]) 
         handler._send_error_json(400, f"Invalid choice: {choice}", error_code="INVALID_CHOICE")
 
 
-def _handle_health_delivery_check(handler: Handler, body: bytes) -> None:
-    """POST /health/delivery-check — e2e delivery probe (admin, localhost-only)."""
-    client_ip = handler.client_address[0] if handler.client_address else ""
-    if client_ip not in ("127.0.0.1", "::1"):
-        handler._send_error_json(403, "Localhost only")
-        return
-    data = handler._parse_body(body)
-    if data is None:
-        return
-    name = _str_field(data, "name").strip().lower()
-    if not name:
-        handler._send_error_json(400, "Missing 'name' — worker to verify")
-        return
-    sessions = _wm().get_registered_sessions()
-    session = sessions.get(name)
-    if not session:
-        handler._send_error_json(404, f"Worker '{name}' not registered")
-        return
-    tmux_name = session.get("tmux", f"{TMUX_PREFIX}{name}")
-    host = get_worker_host(name)
-    token = f"hdc-{int(time.time())}-{os.getpid()}-{name}"
-    ok = send_to_worker(name, f"health-check: {token}")
-    if not ok:
-        handler._send_json(502, {"pass": False, "worker": name, "token": token, "error": "send_to_worker failed"})
-        return
-    time.sleep(5)
-    pane = _capture_pane_text(tmux_name, lines=30, host=host)
-    found = token in pane
-    handler._send_json(
-        200,
-        {
-            "pass": found,
-            "worker": name,
-            "token": token,
-            "delivered": ok,
-            "pane_contains_token": found,
-        },
-    )
-
-
 def _setup_endpoint_routes() -> None:
     r = _endpoint_router  # type: ignore[assignment]
     P, G, D = "POST", "GET", "DELETE"
@@ -11513,7 +11498,6 @@ def _setup_endpoint_routes() -> None:
     r.add(P, "/deploy-configs", lambda h, b, _m: h.handle_deploy_configs(b))
     r.add(P, "/teleport", lambda h, b, _m: handle_teleport_endpoint(h, b))
     r.add(P, "/pilot", lambda h, b, _m: handle_pilot_endpoint(h, b))
-    r.add(P, "/health/delivery-check", lambda h, b, _m: _handle_health_delivery_check(h, b))
     r.add_pattern(P, r"^/guests/send", lambda h, b, m: h.handle_guest_send(b))
     r.add_pattern(P, r"^/guests/reply", lambda h, b, m: h.handle_guest_reply(b))
     r.add_pattern(P, r"^/channels/([^/]+)/members$", lambda h, b, m: h.handle_channel_members(_mg(m), b))
@@ -12284,22 +12268,6 @@ ENDPOINT_REGISTRY: dict[str, dict[str, object]] = {
         "response": {"ok": "bool", "name": "string", "message": "string"},
         "auth": "none",
         "mutates": True,
-    },
-    "POST /health/delivery-check": {
-        "description": "E2E delivery probe: send token to worker, capture tmux pane, confirm visible",
-        "tier": "admin",
-        "body": [
-            {"name": "name", "type": "string", "required": True, "description": "Worker name to verify"},
-        ],
-        "response": {
-            "pass": "bool",
-            "worker": "string",
-            "token": "string",
-            "delivered": "bool",
-            "pane_contains_token": "bool",
-        },
-        "auth": "localhost",
-        "notes": "Blocks ~5s. Localhost-only. Grouped with /health/* diagnostics.",
     },
     "POST /alerts/snooze": {
         "description": "Snooze a specific health alert signal",

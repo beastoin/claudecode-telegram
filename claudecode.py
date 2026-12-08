@@ -38,8 +38,6 @@ from shared import (
     ALERT_COOLDOWN,
     BOT_TOKEN,
     BRIDGE_BIND,
-    BRIDGE_MESH_ENABLED,
-    BRIDGE_MESH_SECRET,
     BRIDGE_PUBLIC_URL,
     BRIDGE_SSH_TARGET,
     BRIDGE_URL,
@@ -168,21 +166,10 @@ from shared import (
     get_app_context,
 )
 
-_beast_mesh_available = False
-try:
-    from beast_mesh import MeshClient, NodeConfig, SendResultCode
-
-    _beast_mesh_available = True
-except ImportError:
-    pass
-
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from bridge import Machine
-
-    if not _beast_mesh_available:
-        from beast_mesh import MeshClient, NodeConfig, SendResultCode
 
 
 class ProcessRegistry:
@@ -508,65 +495,6 @@ def _release_flock(fd: int) -> None:
     os.close(fd)
 
 
-def _get_mesh_client() -> MeshClient | None:
-    """Lazily create a MeshClient using the Python SDK (gRPC, no subprocess)."""
-    global _mesh_client
-    if _mesh_client is not None:
-        return _mesh_client
-    if not BRIDGE_MESH_ENABLED:
-        return None
-    if not _beast_mesh_available:
-        _log(_LOG_WARN, "mesh", "beast_mesh SDK not installed — mesh disabled")
-        return None
-    secret = BRIDGE_MESH_SECRET or os.environ.get("MESH_SECRET", "")
-    _mesh_client = MeshClient(
-        nodes=[NodeConfig("local", "127.0.0.1:10050")],
-        secret=secret,
-        timeout=5.0,
-    )
-    _log(_LOG_INFO, "mesh", "SDK client initialized (gRPC)")
-    return _mesh_client
-
-
-_mesh_client: MeshClient | None = None
-
-
-def mesh_worker_up(worker_name: str) -> bool:
-    client = _get_mesh_client()
-    if not client:
-        return False
-    try:
-        client.worker_up(worker_name)
-        return True
-    except Exception as exc:
-        _log(_LOG_WARN, "mesh", f"worker-up {worker_name} failed: {exc}")
-        return False
-
-
-def mesh_worker_down(worker_name: str) -> bool:
-    client = _get_mesh_client()
-    if not client:
-        return False
-    try:
-        client.worker_down(worker_name)
-        return True
-    except Exception as exc:
-        _log(_LOG_WARN, "mesh", f"worker-down {worker_name} failed: {exc}")
-        return False
-
-
-def mesh_send(worker_name: str, text: str, sender: str = "bridge") -> bool:
-    client = _get_mesh_client()
-    if not client:
-        return False
-    try:
-        result = client.send(from_=sender, to=worker_name, body=text)
-        return bool(result.result == SendResultCode.DELIVERED)
-    except Exception as exc:
-        _log(_LOG_WARN, "mesh", f"send to {worker_name} failed: {exc}")
-        return False
-
-
 def tmux_exists(tmux_name: str, host: str | None = None, timeout: int = 3) -> bool:
     return _remote_run(["tmux", "has-session", "-t", tmux_name], host=host, timeout=timeout).returncode == 0
 
@@ -695,12 +623,27 @@ class ClaudeBackend:
         return build_claude_start_cmd(resume_id)
 
     def send(self, worker_name: str, tmux_name: str, text: str, bridge_url: str, sessions_dir: Path) -> bool:
-        ok = mesh_send(worker_name, text, sender="manager")
-        if ok:
-            _log(_LOG_INFO, "mesh", f"delivered to {worker_name} via mesh")
-        else:
-            _log(_LOG_ERROR, "mesh", f"mesh delivery to {worker_name} failed")
-        return ok
+        import bridge  # noqa: PLC0415  # circular: bridge imports claudecode
+
+        host = bridge.get_worker_host(worker_name)
+        try:
+            if not tmux_exists(tmux_name, host=host, timeout=TIMEOUT_TMUX_CHECK):
+                return False
+        except (subprocess.SubprocessError, OSError):
+            if not host:
+                return False
+        literal = False
+        try:
+            r = _remote_run(
+                ["tmux", "capture-pane", "-t", tmux_name, "-p"],
+                host=host,
+                timeout=TIMEOUT_TMUX_SEND,
+            )
+            if r.returncode == 0 and "Paste code here" in r.stdout:
+                literal = True
+        except (subprocess.SubprocessError, OSError) as exc:
+            _log(_LOG_DEBUG, "probe:send", f"{type(exc).__name__}: {exc}")
+        return tmux_send_message(tmux_name, text, host=host, literal=literal)
 
     def is_online(self, tmux_name: str) -> bool:
         if not tmux_exists(tmux_name):
@@ -1635,17 +1578,6 @@ def export_hook_env(tmux_name: str, backend: str = DEFAULT_WORKER_BACKEND, host:
     bridge_url_val = (BRIDGE_PUBLIC_URL or BRIDGE_URL) if host else BRIDGE_URL
     _remote_run(
         ["tmux", "set-environment", "-t", tmux_name, "BRIDGE_URL", bridge_url_val],
-        host=host,
-        timeout=TIMEOUT_TMUX_CHECK,
-    )
-    if BRIDGE_MESH_SECRET:
-        _remote_run(
-            ["tmux", "set-environment", "-t", tmux_name, "MESH_SECRET", BRIDGE_MESH_SECRET],
-            host=host,
-            timeout=TIMEOUT_TMUX_CHECK,
-        )
-    _remote_run(
-        ["tmux", "set-environment", "-t", tmux_name, "SESSION_NAME", tmux_name],
         host=host,
         timeout=TIMEOUT_TMUX_CHECK,
     )
